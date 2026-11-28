@@ -958,19 +958,22 @@ struct netstat_out {
 
 static int64_t sys_netstat(uint64_t out_va)
 {
-    if (!out_va) return -1;
-    struct netstat_out *o = (struct netstat_out *)out_va;
-    o->present = (uint8_t)e1000_present();
-    o->link    = (uint8_t)e1000_link_up();
-    o->mac[0] = o->mac[1] = o->mac[2] = 0;
-    o->mac[3] = o->mac[4] = o->mac[5] = 0;
-    if (o->present) e1000_mac_addr(o->mac);
-    e1000_stats(&o->rx_frames, &o->tx_frames);
-    net_stack_stats(&o->arp_rx, &o->arp_tx, &o->icmp_rx, &o->icmp_tx,
-                    &o->udp_rx, &o->udp_tx, &o->bad_cksum);
-    o->irq_rx = e1000_rx_irqs();
-    net_our_ip(o->ip);
-    net_gateway(o->gw);
+    /* Filled in a kernel struct and copied out once
+     * (Phase 19 inc.2): no user memory is written
+     * directly. A bad out range is EFAULT. */
+    struct netstat_out o;
+    o.present = (uint8_t)e1000_present();
+    o.link    = (uint8_t)e1000_link_up();
+    o.mac[0] = o.mac[1] = o.mac[2] = 0;
+    o.mac[3] = o.mac[4] = o.mac[5] = 0;
+    if (o.present) e1000_mac_addr(o.mac);
+    e1000_stats(&o.rx_frames, &o.tx_frames);
+    net_stack_stats(&o.arp_rx, &o.arp_tx, &o.icmp_rx, &o.icmp_tx,
+                    &o.udp_rx, &o.udp_tx, &o.bad_cksum);
+    o.irq_rx = e1000_rx_irqs();
+    net_our_ip(o.ip);
+    net_gateway(o.gw);
+    if (copy_to_user(out_va, &o, sizeof(o))) return EFAULT;
     return 0;
 }
 
@@ -1000,8 +1003,12 @@ static int resolve_mac(const uint8_t *ip, uint8_t mac[6])
  * the round-trip time in timer ticks (10 ms each) or -1. */
 static int64_t sys_ping(uint64_t ip_va, uint64_t seq)
 {
-    if (!ip_va) return -1;
-    const uint8_t *ip = (const uint8_t *)ip_va;
+    /* The destination is copied in before any
+     * network action (Phase 19 inc.2): a bad ip
+     * pointer is EFAULT and no ARP or ICMP frame
+     * is emitted for the refused call. */
+    uint8_t ip[4];
+    if (copy_from_user(ip, ip_va, 4)) return EFAULT;
     uint8_t hop[4];
     net_route_ip(ip, hop);
     uint8_t mac[6];
@@ -1030,7 +1037,13 @@ struct dhcp_out {
 
 static int64_t sys_dhcp(uint64_t out_va)
 {
-    if (!out_va) return -1;
+    /* The out range is validated BEFORE the
+     * exchange starts (Phase 19 inc.2): a bad
+     * pointer is EFAULT and no DHCP packet is
+     * emitted. The result is staged in a kernel
+     * struct and copied out on success. */
+    if (!user_range_ok(out_va, sizeof(struct dhcp_out), 1))
+        return EFAULT;
     net_dhcp_start();
     int offered = 0;
     for (int i = 0; i < 40 && !offered; i++) {
@@ -1042,9 +1055,11 @@ static int64_t sys_dhcp(uint64_t out_va)
     for (int i = 0; i < 40; i++) {
         int st = net_dhcp_state();
         if (st == 3) {
-            struct dhcp_out *o = (struct dhcp_out *)out_va;
-            net_dhcp_info(o->ip, o->gw, o->mask, o->dns,
-                          &o->lease_secs, &o->renewals);
+            struct dhcp_out o;
+            net_dhcp_info(o.ip, o.gw, o.mask, o.dns,
+                          &o.lease_secs, &o.renewals);
+            if (copy_to_user(out_va, &o, sizeof(o)))
+                return EFAULT;
             return 0;
         }
         if (st < 0) return -1;
@@ -1059,32 +1074,39 @@ static int64_t sys_dhcp(uint64_t out_va)
 static int64_t sys_nslookup(uint64_t name_va, uint64_t server_va,
                             uint64_t out_va)
 {
-    if (!name_va || !out_va) return -1;
+    /* Every user range is copied in or validated
+     * before any network action (Phase 19 inc.2):
+     * the name via copy_string_from_user, the
+     * explicit server via copy_from_user, and the
+     * out range validated up front; the answer is
+     * staged in a kernel buffer and copied out on
+     * success. Bad ranges are EFAULT. */
     char name[128];
-    const char *src = (const char *)name_va;
-    int i = 0;
-    while (i < 127 && src[i]) { name[i] = src[i]; i++; }
-    name[i] = 0;
-    if (i == 0) return -1;
+    long nl = copy_string_from_user(name, name_va, sizeof(name));
+    if (nl == EFAULT) return EFAULT;
+    if (nl == 0) return -1;
     uint8_t server[4];
     if (server_va) {
-        const uint8_t *sv = (const uint8_t *)server_va;
-        for (int k = 0; k < 4; k++) server[k] = sv[k];
+        if (copy_from_user(server, server_va, 4)) return EFAULT;
     } else {
         net_dns_server(server);
     }
     int zero = 1;
     for (int k = 0; k < 4; k++) if (server[k]) zero = 0;
     if (zero) return -1;
+    if (!user_range_ok(out_va, 4, 1)) return EFAULT;
     uint8_t hop[4];
     net_route_ip(server, hop);
     uint8_t mac[6];
     if (!resolve_mac(hop, mac)) return -1;
     if (net_dns_begin(name, server, mac) != 0) return -1;
-    uint8_t *out = (uint8_t *)out_va;
+    uint8_t out[4];
     for (int j = 0; j < 40; j++) {
         int r = net_dns_poll(out);
-        if (r == 1) return 0;
+        if (r == 1) {
+            if (copy_to_user(out_va, out, 4)) return EFAULT;
+            return 0;
+        }
         if (r < 0) return -1;
         sched_block_current((uint64_t)timer_ticks() + 10);
     }
@@ -1123,10 +1145,20 @@ static int64_t sys_tcplisten(uint64_t port)
 
 static int64_t sys_tcpaccept(uint64_t out_va)
 {
-    if (!out_va) return -1;
-    struct tcpaccept_out *o = (struct tcpaccept_out *)out_va;
+    /* The out range is validated BEFORE the wait
+     * (Phase 19 inc.2): a bad pointer is EFAULT
+     * immediately, not after a 30 s block or when a
+     * connection happens to arrive. The result is
+     * staged in a kernel struct and copied out. */
+    if (!user_range_ok(out_va, sizeof(struct tcpaccept_out), 1))
+        return EFAULT;
+    struct tcpaccept_out o;
     for (int i = 0; i < 300; i++) {
-        if (net_tcp_accepted(o->ip, &o->port)) return 0;
+        if (net_tcp_accepted(o.ip, &o.port)) {
+            if (copy_to_user(out_va, &o, sizeof(o)))
+                return EFAULT;
+            return 0;
+        }
         net_tcp_server_tick();
         sched_block_current((uint64_t)timer_ticks() + 10);
     }
@@ -1165,10 +1197,12 @@ static int64_t sys_tcpsrv_close(void)
  * retransmit tick from their wait loops. */
 static int64_t sys_tcpsrv_send(uint64_t data_va, uint64_t len)
 {
-    if (!data_va || len == 0 || len > 1024) return -1;
+    if (len == 0 || len > 1024) return -1;
     static uint8_t skbuf[1024];
-    const uint8_t *d = (const uint8_t *)data_va;
-    for (uint64_t k = 0; k < len; k++) skbuf[k] = d[k];
+    /* Staged via copy_from_user before any network
+     * action (Phase 19 inc.2): a bad data pointer is
+     * EFAULT and nothing is sent. */
+    if (copy_from_user(skbuf, data_va, len)) return EFAULT;
     for (int i = 0; i < 50; i++) {
         if (net_tcp_server_send(skbuf, (uint32_t)len) == 0) goto sent;
         if (net_tcp_server_state() == NET_TCP_CLOSED) return -1;
@@ -1190,11 +1224,21 @@ static int64_t sys_tcpsrv_send(uint64_t data_va, uint64_t len)
 
 static int64_t sys_tcpsrv_recv(uint64_t out_va, uint64_t cap)
 {
-    if (!out_va || cap == 0 || cap > 2048) return -1;
-    uint8_t *out = (uint8_t *)out_va;
+    if (cap == 0 || cap > 2048) return -1;
+    /* The out range is validated up front and the
+     * data is staged through a kernel buffer (Phase
+     * 19 inc.2): net_tcp_server_recv no longer
+     * writes into user memory. A bad out pointer is
+     * EFAULT before anything is received. */
+    if (!user_range_ok(out_va, cap, 1)) return EFAULT;
+    static uint8_t rkbuf[2048];
     for (int i = 0; i < 600; i++) {
-        int n = net_tcp_server_recv(out, (uint32_t)cap);
-        if (n > 0) return n;
+        int n = net_tcp_server_recv(rkbuf, (uint32_t)cap);
+        if (n > 0) {
+            if (copy_to_user(out_va, rkbuf, (uint64_t)n))
+                return EFAULT;
+            return n;
+        }
         if (net_tcp_server_eof()) return 0;
         if (net_tcp_server_state() == NET_TCP_CLOSED) return 0;
         net_tcp_server_tick();
@@ -1206,12 +1250,27 @@ static int64_t sys_tcpsrv_recv(uint64_t out_va, uint64_t cap)
 static int64_t sys_tcpecho(uint64_t ip_va, uint64_t port,
                            uint64_t args_va)
 {
-    if (!ip_va || !args_va) return -1;
-    const uint8_t *ip = (const uint8_t *)ip_va;
-    struct tcpecho_args *a = (struct tcpecho_args *)args_va;
-    if (!a->data || !a->out || a->len == 0 || a->len > 1024
-        || a->cap == 0)
+    /* Every user range is copied in or validated
+     * BEFORE any network action (Phase 19 inc.2),
+     * level by level: the ip bytes and the args
+     * struct via copy_from_user, then the struct's
+     * nested data range copied into the kernel send
+     * buffer, then the nested out range validated
+     * for the full cap. A bad pointer at any level
+     * is EFAULT and no ARP, SYN or data frame is
+     * emitted for the refused call. */
+    uint8_t ip[4];
+    if (copy_from_user(ip, ip_va, 4)) return EFAULT;
+    struct tcpecho_args a;
+    if (copy_from_user(&a, args_va, sizeof(a))) return EFAULT;
+    if (!a.data || !a.out || a.len == 0 || a.len > 1024
+        || a.cap == 0 || a.cap > 8192)
         return -1;
+    static uint8_t kbuf[1024];
+    if (copy_from_user(kbuf, (uint64_t)a.data, a.len))
+        return EFAULT;
+    if (!user_range_ok((uint64_t)a.out, a.cap, 1))
+        return EFAULT;
     uint8_t hop[4];
     net_route_ip(ip, hop);
     uint8_t mac[6];
@@ -1229,11 +1288,7 @@ static int64_t sys_tcpecho(uint64_t ip_va, uint64_t port,
         net_tcp_reset();
         return -1;
     }
-    static uint8_t kbuf[1024];
-    const char *d = a->data;
-    for (unsigned int k = 0; k < a->len; k++)
-        kbuf[k] = (uint8_t)d[k];
-    if (net_tcp_send(kbuf, a->len) != 0) {
+    if (net_tcp_send(kbuf, a.len) != 0) {
         net_tcp_reset();
         return -1;
     }
@@ -1243,10 +1298,13 @@ static int64_t sys_tcpecho(uint64_t ip_va, uint64_t port,
         net_tcp_retransmit();
         sched_block_current((uint64_t)timer_ticks() + 10);
     }
+    /* The reply is collected into a kernel staging
+     * buffer and copied out once, at the end (the
+     * out range was validated before connecting). */
+    static uint8_t rbuf[8192];
     unsigned int total = 0;
-    for (i = 0; i < 100 && total < a->cap; i++) {
-        int n = net_tcp_recv((uint8_t *)a->out + total,
-                             a->cap - total);
+    for (i = 0; i < 100 && total < a.cap; i++) {
+        int n = net_tcp_recv(rbuf + total, a.cap - total);
         if (n > 0) total += (unsigned int)n;
         if (net_tcp_eof()) break;
         if (net_tcp_error()) break;
@@ -1261,6 +1319,8 @@ static int64_t sys_tcpecho(uint64_t ip_va, uint64_t port,
     int err = net_tcp_error();
     net_tcp_reset();
     if (err && total == 0) return -1;
+    if (total > 0 && copy_to_user((uint64_t)a.out, rbuf, total))
+        return EFAULT;
     return (int64_t)total;
 }
 

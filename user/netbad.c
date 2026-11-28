@@ -1,0 +1,141 @@
+/* netbad — hostile-pointer probe for the network
+ * syscalls (Phase 19 inc.2). Every network handler
+ * that takes a user pointer is called with an
+ * unmapped pointer and with a kernel-range pointer
+ * (0x1000, inside the shared identity map); each
+ * must be refused with EFAULT (-3) BEFORE any
+ * network action. The no-action half is evidenced
+ * with the netstat counters: e1000 tx_frames and
+ * the ARP/ICMP/UDP transmit counters must be
+ * identical before and after the whole battery —
+ * a refused call emits nothing, not even an ARP
+ * request. A valid netstat round-trip and a stable
+ * pid close the probe; the shell staying alive is
+ * proven by the harness typing further commands.
+ */
+#include "../src/lib/syscall.h"
+
+#define KPTR ((void *)0x1000)
+#define UPTR ((void *)0x50000000000UL)
+
+static long slen(const char *s) { long n = 0; while (s[n]) n++; return n; }
+static void puts_u(const char *s) { sys_write(1, s, slen(s)); }
+static void putnum(long v)
+{
+    char tmp[24], out[24];
+    int i = 0, j = 0;
+    if (v == 0) { puts_u("0"); return; }
+    if (v < 0) { puts_u("-"); v = -v; }
+    while (v) { tmp[i++] = (char)('0' + (v % 10)); v /= 10; }
+    while (i) out[j++] = tmp[--i];
+    out[j] = 0;
+    puts_u(out);
+}
+
+static int fails;
+static void expect(const char *name, long got, long want)
+{
+    if (got == want) {
+        puts_u("netbad: ok ");
+        puts_u(name);
+        puts_u("\r\n");
+    } else {
+        puts_u("netbad: FAIL ");
+        puts_u(name);
+        puts_u(" got ");
+        putnum(got);
+        puts_u(" want ");
+        putnum(want);
+        puts_u("\r\n");
+        fails++;
+    }
+}
+
+void _start(long argc, char **argv)
+{
+    (void)argc; (void)argv;
+    long pid0 = sys_getpid();
+
+    struct netstat_out before, after;
+    if (sys_netstat(&before) != 0) {
+        puts_u("netbad: FAIL netstat baseline\r\n");
+        sys_exit(1);
+    }
+
+    static const unsigned char good_ip[4] = {192, 168, 77, 1};
+    static const unsigned char good_srv[4] = {192, 168, 77, 1};
+    unsigned char out4[4];
+    char databuf[64];
+    struct tcpecho_args good_args;
+    good_args.data = "ping";
+    good_args.len = 4;
+    good_args.cap = 16;
+    good_args.out = databuf;
+    struct tcpecho_args bad_data_args = good_args;
+    bad_data_args.data = (const char *)KPTR;
+    struct tcpecho_args bad_out_args = good_args;
+    bad_out_args.out = (char *)KPTR;
+    struct tcpecho_args bad_outu_args = good_args;
+    bad_outu_args.out = (char *)UPTR;
+
+    expect("netstat-kernel", sys_netstat((struct netstat_out *)KPTR), EFAULT);
+    expect("netstat-unmapped", sys_netstat((struct netstat_out *)UPTR), EFAULT);
+    expect("ping-kernel", sys_ping((const unsigned char *)KPTR, 1), EFAULT);
+    expect("ping-unmapped", sys_ping((const unsigned char *)UPTR, 1), EFAULT);
+    expect("dhcp-kernel", sys_dhcp((struct dhcp_out *)KPTR), EFAULT);
+    expect("dhcp-unmapped", sys_dhcp((struct dhcp_out *)UPTR), EFAULT);
+    expect("nslookup-name-kernel",
+           sys_nslookup((const char *)KPTR, 0, out4), EFAULT);
+    expect("nslookup-name-unmapped",
+           sys_nslookup((const char *)UPTR, 0, out4), EFAULT);
+    expect("nslookup-server-kernel",
+           sys_nslookup("example.com", (const unsigned char *)KPTR, out4),
+           EFAULT);
+    expect("nslookup-out-kernel",
+           sys_nslookup("example.com", good_srv, (unsigned char *)KPTR),
+           EFAULT);
+    expect("nslookup-out-unmapped",
+           sys_nslookup("example.com", good_srv, (unsigned char *)UPTR),
+           EFAULT);
+    expect("tcpecho-ip-kernel",
+           sys_tcpecho((const unsigned char *)KPTR, 80, &good_args), EFAULT);
+    expect("tcpecho-args-kernel",
+           sys_tcpecho(good_ip, 80, (struct tcpecho_args *)KPTR), EFAULT);
+    expect("tcpecho-args-unmapped",
+           sys_tcpecho(good_ip, 80, (struct tcpecho_args *)UPTR), EFAULT);
+    expect("tcpecho-data-kernel",
+           sys_tcpecho(good_ip, 80, &bad_data_args), EFAULT);
+    expect("tcpecho-out-kernel",
+           sys_tcpecho(good_ip, 80, &bad_out_args), EFAULT);
+    expect("tcpecho-out-unmapped",
+           sys_tcpecho(good_ip, 80, &bad_outu_args), EFAULT);
+    expect("tcpaccept-kernel",
+           sys_tcpaccept((struct tcpaccept_out *)KPTR), EFAULT);
+    expect("tcpaccept-unmapped",
+           sys_tcpaccept((struct tcpaccept_out *)UPTR), EFAULT);
+    expect("tcpsrv-send-kernel", sys_tcpsrv_send(KPTR, 4), EFAULT);
+    expect("tcpsrv-send-unmapped", sys_tcpsrv_send(UPTR, 4), EFAULT);
+    expect("tcpsrv-recv-kernel", sys_tcpsrv_recv(KPTR, 16), EFAULT);
+    expect("tcpsrv-recv-unmapped", sys_tcpsrv_recv(UPTR, 16), EFAULT);
+
+    /* No refused call emitted a packet: every
+     * transmit counter is unchanged. */
+    if (sys_netstat(&after) != 0) {
+        puts_u("netbad: FAIL netstat after\r\n");
+        fails++;
+    } else if (after.tx_frames == before.tx_frames
+               && after.arp_tx == before.arp_tx
+               && after.icmp_tx == before.icmp_tx
+               && after.udp_tx == before.udp_tx) {
+        puts_u("netbad: quiet\r\n");
+    } else {
+        puts_u("netbad: FAIL traffic emitted by a refused call\r\n");
+        fails++;
+    }
+
+    if (sys_getpid() == pid0) puts_u("netbad: pid stable\r\n");
+    else { puts_u("netbad: FAIL pid changed\r\n"); fails++; }
+
+    puts_u("netbad: done\r\n");
+    sys_exit(fails ? 1 : 0);
+}
