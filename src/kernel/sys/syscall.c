@@ -1107,10 +1107,12 @@ static int64_t sys_nslookup(uint64_t name_va, uint64_t server_va,
             if (copy_to_user(out_va, out, 4)) return EFAULT;
             return 0;
         }
+        if (r == -4) return -4;   /* NXDOMAIN (Phase 19 inc.4) */
+        if (r == -5) return -5;   /* no record at the chain's end */
         if (r < 0) return -1;
         sched_block_current((uint64_t)timer_ticks() + 10);
     }
-    return -1;
+    return -6;   /* timeout: the ~4 s budget covers the whole chain */
 }
 
 /* SYS_TCPECHO (Phase 9): one TCP exchange. Connects to ip:port,

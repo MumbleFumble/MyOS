@@ -256,6 +256,11 @@ long sys_tcpsrv_send(const void *data, long len);
 long sys_tcpsrv_recv(void *out, long cap);
 long sys_tcpecho(const unsigned char *ip, unsigned short port,
                  struct tcpecho_args *args);
+/* sys_nslookup outcomes (Phase 19 inc.4): 0 success,
+ * EFAULT -3 bad pointer, -1 other failure. */
+#define NS_NXDOMAIN (-4)   /* the name does not exist */
+#define NS_NORECORD (-5)   /* no A record at the end of the chain */
+#define NS_TIMEOUT  (-6)   /* no completing response in ~4 s */
 long sys_nslookup(const char *name, const unsigned char *server,
                   unsigned char out[4]);
 long sys_dma_stat(unsigned long *dma, unsigned long *err, unsigned long *pio);

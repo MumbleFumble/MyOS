@@ -538,10 +538,20 @@ void net_route_ip(const uint8_t ip[4], uint8_t next_hop[4])
  * the response by id and walks the answers (names may be compressed)
  * to the first A record. */
 #define DNS_CLIENT_PORT 53317
-static volatile int dns_state = 0;   /* 0 idle, 1 waiting, 2 done, -1 error */
+/* 0 idle, 1 waiting, 2 done; errors: -1 generic,
+ * -4 NXDOMAIN, -5 no record at the end of the chain
+ * (Phase 19 inc.4). */
+static volatile int dns_state = 0;
 static uint16_t dns_id = 0;
 static uint8_t dns_result_ip[4];
-static char dns_qname[128];
+static char dns_qname[128];   /* the ORIGINAL name (the cache key) */
+static char dns_cur[128];     /* the name the in-flight query asks for */
+static uint8_t dns_server_ip[4];
+static uint8_t dns_server_mac[6];
+static int dns_hops;          /* CNAME hops followed, this resolution */
+#define DNS_MAX_HOPS 8
+static char dns_chain[DNS_MAX_HOPS + 1][128];  /* names visited */
+static int dns_chain_n;
 
 /* Answer cache (Phase 11 inc.3): 8 entries, TTL from the answer
  * (capped at 24 h), round-robin replacement. A hit completes the
@@ -560,22 +570,11 @@ static int dns_name_eq(const char *a, const char *b)
     return 1;
 }
 
-int net_dns_begin(const char *name, const uint8_t server_ip[4],
-                  const uint8_t server_mac[6])
+/* Build and send one A query for name to the stored
+ * server (Phase 19 inc.4: factored out of
+ * net_dns_begin so the CNAME follow can re-query). */
+static int dns_send_query(const char *name)
 {
-    int ni = 0;
-    while (name[ni] && ni < 127) { dns_qname[ni] = name[ni]; ni++; }
-    dns_qname[ni] = 0;
-    uint32_t now = (uint32_t)timer_ticks();
-    for (int i = 0; i < DNS_CACHE_N; i++) {
-        if (dns_cache[i].name[0]
-            && dns_name_eq(dns_cache[i].name, name)
-            && (int32_t)(dns_cache[i].expiry - now) > 0) {
-            ip_copy(dns_result_ip, dns_cache[i].ip);
-            dns_state = 2;
-            return 0;   /* cache hit: no packet sent */
-        }
-    }
     static uint8_t q[320];
     uint16_t id = (uint16_t)(timer_ticks() ^ 0xD355u);
     q[0] = (uint8_t)(id >> 8); q[1] = (uint8_t)id;
@@ -606,16 +605,103 @@ int net_dns_begin(const char *name, const uint8_t server_ip[4],
     for (uint16_t i = 0; i < qlen; i++) udp[8 + i] = q[i];
     dns_id = id;
     dns_state = 1;
-    return send_ipv4(server_mac, server_ip, 17, udp, (uint16_t)(8 + qlen));
+    return send_ipv4(dns_server_mac, dns_server_ip, 17,
+                     udp, (uint16_t)(8 + qlen));
 }
 
+int net_dns_begin(const char *name, const uint8_t server_ip[4],
+                  const uint8_t server_mac[6])
+{
+    int ni = 0;
+    while (name[ni] && ni < 127) { dns_qname[ni] = name[ni]; ni++; }
+    dns_qname[ni] = 0;
+    int ci = 0;
+    while (name[ci] && ci < 127) { dns_cur[ci] = name[ci]; ci++; }
+    dns_cur[ci] = 0;
+    int vi = 0;
+    while (name[vi] && vi < 127) { dns_chain[0][vi] = name[vi]; vi++; }
+    dns_chain[0][vi] = 0;
+    dns_chain_n = 1;
+    dns_hops = 0;
+    ip_copy(dns_server_ip, server_ip);
+    mac_copy(dns_server_mac, server_mac);
+    uint32_t now = (uint32_t)timer_ticks();
+    for (int i = 0; i < DNS_CACHE_N; i++) {
+        if (dns_cache[i].name[0]
+            && dns_name_eq(dns_cache[i].name, name)
+            && (int32_t)(dns_cache[i].expiry - now) > 0) {
+            ip_copy(dns_result_ip, dns_cache[i].ip);
+            dns_state = 2;
+            return 0;   /* cache hit: no packet sent */
+        }
+    }
+    return dns_send_query(name);
+}
+
+/* 1 = done (out_ip filled), 0 = waiting, -4 NXDOMAIN,
+ * -5 no record at the end of the chain, -1 other
+ * error (Phase 19 inc.4). */
 int net_dns_poll(uint8_t out_ip[4])
 {
     if (dns_state == 2) {
         ip_copy(out_ip, dns_result_ip);
         return 1;
     }
-    return dns_state < 0 ? -1 : 0;
+    return dns_state < 0 ? dns_state : 0;
+}
+
+static int dns_name_ieq(const char *a, const char *b)
+{
+    for (int i = 0; i < 127; i++) {
+        char ca = a[i], cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + 32);
+        if (ca != cb) return 0;
+        if (!ca) return 1;
+    }
+    return 1;
+}
+
+/* Expand a possibly-compressed name at off into
+ * dotted form in out (NUL-terminated). Bounded:
+ * every read is range-checked, pointer jumps are
+ * capped, and the output length is capped; any
+ * malformation returns -1. *next receives the
+ * offset just past the name at its original site
+ * (past the pointer, when one was followed). */
+static int dns_read_name(const uint8_t *p, uint32_t len, uint32_t off,
+                         char *out, uint32_t outcap, uint32_t *next)
+{
+    uint32_t o = off, oi = 0, jumps = 0;
+    int jumped = 0;
+    for (;;) {
+        if (o >= len) return -1;
+        uint8_t c = p[o];
+        if (c == 0) {
+            if (!jumped) *next = o + 1;
+            break;
+        }
+        if ((c & 0xC0) == 0xC0) {
+            if (o + 1 >= len) return -1;
+            if (!jumped) *next = o + 2;
+            jumped = 1;
+            o = ((uint32_t)(c & 0x3F) << 8) | p[o + 1];
+            if (++jumps > 16) return -1;
+            continue;
+        }
+        if (c & 0xC0) return -1;
+        if (o + 1 + c > len) return -1;
+        if (oi > 0) {
+            if (oi + 1 >= outcap) return -1;
+            out[oi++] = '.';
+        }
+        if (oi + c >= outcap) return -1;
+        for (uint8_t i = 0; i < c; i++) out[oi++] = (char)p[o + 1 + i];
+        o += 1 + c;
+    }
+    if (oi >= outcap) return -1;
+    out[oi] = 0;
+    return 0;
 }
 
 static int dns_skip_name(const uint8_t *p, uint32_t len, uint32_t off,
@@ -632,6 +718,20 @@ static int dns_skip_name(const uint8_t *p, uint32_t len, uint32_t off,
     }
 }
 
+/* Process one response (Phase 19 inc.4). The A
+ * record accepted must be OWNED by the name the
+ * chain has reached — a decoy A for another name
+ * is ignored. A CNAME for the current name is
+ * followed: first by re-scanning THIS response for
+ * the target, and when the target has no records
+ * here, by re-querying the server for it. At most
+ * DNS_MAX_HOPS follows per resolution; a repeated
+ * name (loop) or the limit is a generic error.
+ * Outcomes: state 2 with the A record (cached
+ * under the ORIGINAL name with the A record's
+ * TTL), -4 NXDOMAIN (any hop), -5 the chain ended
+ * with no A record, -1 any other failure. Error
+ * outcomes are never cached. */
 static void dns_input(const uint8_t *udp, uint32_t ulen)
 {
     if (dns_state != 1 || ulen < 8 + 12)
@@ -640,7 +740,9 @@ static void dns_input(const uint8_t *udp, uint32_t ulen)
     uint32_t len = ulen - 8;
     if (be16(p) != dns_id)
         return;
-    if ((p[3] & 0x0F) != 0) { dns_state = -1; return; }   /* rcode */
+    uint8_t rcode = (uint8_t)(p[3] & 0x0F);
+    if (rcode == 3) { dns_state = -4; return; }
+    if (rcode != 0) { dns_state = -1; return; }
     uint16_t qd = be16(p + 4), an = be16(p + 6);
     uint32_t o = 12;
     for (uint16_t i = 0; i < qd; i++) {
@@ -650,34 +752,101 @@ static void dns_input(const uint8_t *udp, uint32_t ulen)
         }
         o += 4;
     }
-    for (uint16_t i = 0; i < an; i++) {
-        if (dns_skip_name(p, len, o, &o) < 0 || o + 10 > len) {
-            dns_state = -1;
-            return;
+    const uint32_t ans_off = o;
+    char cur[128];
+    int ci = 0;
+    while (dns_cur[ci] && ci < 127) { cur[ci] = dns_cur[ci]; ci++; }
+    cur[ci] = 0;
+    int followed_here = 0;
+    for (;;) {
+        /* One scan of the answer section for cur. */
+        uint32_t ao = ans_off;
+        int have_a = 0;
+        uint8_t a_ip[4];
+        uint32_t a_ttl = 0;
+        int have_cname = 0;
+        char target[128];
+        for (uint16_t i = 0; i < an; i++) {
+            char owner[128];
+            uint32_t noff;
+            if (dns_read_name(p, len, ao, owner, sizeof(owner),
+                              &noff) < 0 || noff + 10 > len) {
+                dns_state = -1;
+                return;
+            }
+            uint16_t type = be16(p + noff);
+            uint32_t ttl = be32(p + noff + 4);
+            uint16_t rdlen = be16(p + noff + 8);
+            uint32_t rdata = noff + 10;
+            if (rdata + rdlen > len) { dns_state = -1; return; }
+            if (dns_name_ieq(owner, cur)) {
+                if (type == 1 && rdlen == 4) {
+                    ip_copy(a_ip, p + rdata);
+                    a_ttl = ttl;
+                    have_a = 1;
+                    break;
+                }
+                if (type == 5 && !have_cname) {
+                    uint32_t dummy;
+                    if (dns_read_name(p, len, rdata, target,
+                                      sizeof(target), &dummy) < 0) {
+                        dns_state = -1;
+                        return;
+                    }
+                    have_cname = 1;
+                }
+            }
+            ao = rdata + rdlen;
         }
-        uint16_t type = be16(p + o);
-        uint32_t ttl = be32(p + o + 4);
-        uint16_t rdlen = be16(p + o + 8);
-        o += 10;
-        if (o + rdlen > len) { dns_state = -1; return; }
-        if (type == 1 && rdlen == 4) {
-            ip_copy(dns_result_ip, p + o);
+        if (have_a) {
+            ip_copy(dns_result_ip, a_ip);
             dns_state = 2;
-            if (ttl > 0) {   /* cache the answer (Phase 11) */
+            if (a_ttl > 0) {   /* cache under the ORIGINAL name */
+                uint32_t ttl = a_ttl;
                 if (ttl > 86400) ttl = 86400;
                 struct dns_ent *e = &dns_cache[dns_cache_pos];
                 dns_cache_pos = (dns_cache_pos + 1) % DNS_CACHE_N;
-                int ci = 0;
-                while (dns_qname[ci] && ci < 127) { e->name[ci] = dns_qname[ci]; ci++; }
-                e->name[ci] = 0;
-                ip_copy(e->ip, p + o);
+                int ei = 0;
+                while (dns_qname[ei] && ei < 127) { e->name[ei] = dns_qname[ei]; ei++; }
+                e->name[ei] = 0;
+                ip_copy(e->ip, a_ip);
                 e->expiry = (uint32_t)timer_ticks() + ttl * 100;
             }
             return;
         }
-        o += rdlen;
+        if (!have_cname) {
+            if (followed_here) {
+                /* The chain left this response: ask
+                 * the server for the target. */
+                int ti = 0;
+                while (cur[ti] && ti < 127) { dns_cur[ti] = cur[ti]; ti++; }
+                dns_cur[ti] = 0;
+                if (dns_send_query(cur) != 0) dns_state = -1;
+                return;   /* still waiting (or errored) */
+            }
+            dns_state = -5;   /* the chain ends with no A */
+            return;
+        }
+        /* Follow the CNAME: hop budget + loop check. */
+        if (dns_hops >= DNS_MAX_HOPS) { dns_state = -1; return; }
+        for (int v = 0; v < dns_chain_n; v++)
+            if (dns_name_ieq(target, dns_chain[v])) {
+                dns_state = -1;   /* loop */
+                return;
+            }
+        dns_hops++;
+        int ti = 0;
+        while (target[ti] && ti < 127) {
+            dns_chain[dns_chain_n][ti] = target[ti];
+            ti++;
+        }
+        dns_chain[dns_chain_n][ti] = 0;
+        dns_chain_n++;
+        int ki = 0;
+        while (target[ki] && ki < 127) { cur[ki] = target[ki]; ki++; }
+        cur[ki] = 0;
+        followed_here = 1;
     }
-    dns_state = -1;   /* no A record in the answers */
 }
 
 void net_dns_server(uint8_t out[4]) { ip_copy(out, our_dns); }

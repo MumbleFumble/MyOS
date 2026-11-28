@@ -516,7 +516,11 @@ static void cmd_nslookup(const char *arg)
     if (arg[i] == ' ' && parse_ip(arg + i + 1, server))
         sv = server;
     unsigned char out[4];
-    if (sys_nslookup(name, sv, out) != 0) {
+    long lr = sys_nslookup(name, sv, out);
+    if (lr == NS_NXDOMAIN) { puts_u("nslookup: no such name\r\n"); return; }
+    if (lr == NS_NORECORD) { puts_u("nslookup: no record\r\n"); return; }
+    if (lr == NS_TIMEOUT) { puts_u("nslookup: timed out\r\n"); return; }
+    if (lr != 0) {
         puts_u("nslookup: failed\r\n");
         return;
     }
