@@ -332,6 +332,20 @@ sys_trywait:
     int  0x80
     ret
 
+/* long sys_udpsend(const unsigned char *ip, struct udpsend_args *args) */
+.global sys_udpsend
+sys_udpsend:
+    mov  rax, 51        /* SYS_UDPSEND */
+    int  0x80
+    ret
+
+/* long sys_udprecv(unsigned short port, struct udprecv_args *args) */
+.global sys_udprecv
+sys_udprecv:
+    mov  rax, 52        /* SYS_UDPRECV */
+    int  0x80
+    ret
+
 /* long sys_prefetch_policy(long index) */
 .global sys_prefetch_policy
 sys_prefetch_policy:

@@ -73,6 +73,12 @@
 #define SYS_TRYWAIT 50       /* trywait(pid) -> exit code, -2 if still
                               * running, -1 if not the caller's child
                               * (Phase 18: shell job reaping) */
+#define SYS_UDPSEND 51       /* udpsend(ip, args) -> source port used
+                              * or -1, EFAULT on a bad pointer
+                              * (Phase 19: UDP datagrams for ring 3) */
+#define SYS_UDPRECV 52       /* udprecv(port, args) -> bytes received
+                              * or -1, EFAULT on a bad pointer
+                              * (Phase 19) */
 
 /* Scheduling policy indices for SYS_SETPOLICY */
 #define SCHED_POLICY_RR  0   /* round-robin (default)   */

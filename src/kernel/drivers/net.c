@@ -683,6 +683,87 @@ static void dns_input(const uint8_t *udp, uint32_t ulen)
 void net_dns_server(uint8_t out[4]) { ip_copy(out, our_dns); }
 
 /* ---- UDP: echo server on port 7 ---- */
+/* ---- UDP datagrams for ring 3 (Phase 19 inc.3) ----
+ * One claimed local port at a time, fed by a 4-slot
+ * FIFO queue. Overflow drops the NEW datagram and
+ * counts the drop; a queued datagram larger than
+ * the receiver's cap is truncated at dequeue (and
+ * one larger than the slot is truncated at
+ * enqueue). The kernel-internal consumers (DHCP 68,
+ * DNS 53317, echo 7) are dispatched before the
+ * queue in udp_input and their ports can neither
+ * be claimed nor used as a send source. */
+#define UDPQ_N       4
+#define UDPQ_PAYLOAD 1024
+static struct {
+    uint8_t  data[UDPQ_PAYLOAD];
+    uint16_t len;
+    uint8_t  src_ip[4];
+    uint16_t src_port;
+} udp_q[UDPQ_N];
+static int      udp_q_head;      /* oldest slot */
+static int      udp_q_count;
+static uint16_t udp_claim_port;  /* 0 = unclaimed */
+static uint32_t udp_q_drops;
+static uint16_t udp_next_eph = 49152;
+
+int net_udp_port_reserved(uint16_t port)
+{
+    return port == 7 || port == 68 || port == DNS_CLIENT_PORT;
+}
+
+int net_udp_send(const uint8_t dst_ip[4], const uint8_t dst_mac[6],
+                 uint16_t *src_port_io, uint16_t dst_port,
+                 const uint8_t *data, uint16_t len)
+{
+    if (len > UDPQ_PAYLOAD) return -1;
+    uint16_t sport = *src_port_io;
+    if (sport == 0) {
+        sport = udp_next_eph;
+        udp_next_eph++;
+        if (udp_next_eph >= 61000) udp_next_eph = 49152;
+    } else if (net_udp_port_reserved(sport)) {
+        return -1;
+    }
+    static uint8_t udp[8 + UDPQ_PAYLOAD];
+    put_be16(udp + 0, sport);
+    put_be16(udp + 2, dst_port);
+    put_be16(udp + 4, (uint16_t)(8 + len));
+    udp[6] = 0; udp[7] = 0;      /* checksum 0, as DNS/DHCP */
+    for (uint16_t i = 0; i < len; i++) udp[8 + i] = data[i];
+    if (send_ipv4(dst_mac, dst_ip, 17, udp, (uint16_t)(8 + len)) != 0)
+        return -1;
+    stat_udp_tx++;
+    *src_port_io = sport;
+    return 0;
+}
+
+int net_udp_claim(uint16_t port)
+{
+    if (port == 0 || net_udp_port_reserved(port)) return -1;
+    if (port != udp_claim_port) {
+        udp_claim_port = port;
+        udp_q_head = 0;
+        udp_q_count = 0;
+    }
+    return 0;
+}
+
+int net_udp_recv_poll(uint8_t *out, uint32_t cap,
+                      uint8_t src_ip[4], uint16_t *src_port)
+{
+    if (udp_q_count == 0) return 0;
+    int slot = udp_q_head;
+    uint32_t n = udp_q[slot].len;
+    if (n > cap) n = cap;
+    for (uint32_t i = 0; i < n; i++) out[i] = udp_q[slot].data[i];
+    ip_copy(src_ip, udp_q[slot].src_ip);
+    *src_port = udp_q[slot].src_port;
+    udp_q_head = (udp_q_head + 1) % UDPQ_N;
+    udp_q_count--;
+    return (int)n;
+}
+
 static void udp_input(const uint8_t *f, uint16_t len, uint16_t ip_total)
 {
     const uint8_t *ip = f + 14;
@@ -707,8 +788,29 @@ static void udp_input(const uint8_t *f, uint16_t len, uint16_t ip_total)
         dns_input(udp, ulen);
         return;
     }
-    if (be16(udp + 2) != 7)      /* echo port only */
+    if (be16(udp + 2) != 7) {
+        /* Not a kernel consumer: the ring-3 queue
+         * takes datagrams for the claimed port;
+         * anything else is dropped, as before. */
+        if (udp_claim_port != 0
+            && be16(udp + 2) == udp_claim_port) {
+            stat_udp_rx++;
+            if (udp_q_count == UDPQ_N) {
+                udp_q_drops++;   /* drop-newest */
+                return;
+            }
+            int slot = (udp_q_head + udp_q_count) % UDPQ_N;
+            uint32_t plen = (uint32_t)ulen - 8;
+            if (plen > UDPQ_PAYLOAD) plen = UDPQ_PAYLOAD;
+            for (uint32_t i = 0; i < plen; i++)
+                udp_q[slot].data[i] = udp[8 + i];
+            udp_q[slot].len = (uint16_t)plen;
+            ip_copy(udp_q[slot].src_ip, ip + 12);
+            udp_q[slot].src_port = be16(udp + 0);
+            udp_q_count++;
+        }
         return;
+    }
     stat_udp_rx++;
 
     static uint8_t seg[2048 - 14 - 20];

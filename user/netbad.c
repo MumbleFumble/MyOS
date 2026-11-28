@@ -118,6 +118,43 @@ void _start(long argc, char **argv)
     expect("tcpsrv-recv-kernel", sys_tcpsrv_recv(KPTR, 16), EFAULT);
     expect("tcpsrv-recv-unmapped", sys_tcpsrv_recv(UPTR, 16), EFAULT);
 
+    /* The Phase 19 UDP syscalls, EFAULT-safe from
+     * birth: bad ip, args, nested data and nested
+     * buf pointers all refuse before any send or
+     * claim (the recv checks use port 40001; the
+     * EFAULT fires before the claim, so no binding
+     * changes either). */
+    struct udpsend_args good_sa;
+    good_sa.dst_port = 9999;
+    good_sa.src_port = 0;
+    good_sa.data = "x";
+    good_sa.len = 1;
+    struct udpsend_args bad_data_sa = good_sa;
+    bad_data_sa.data = KPTR;
+    struct udpsend_args bad_datau_sa = good_sa;
+    bad_datau_sa.data = UPTR;
+    struct udprecv_args good_ra;
+    good_ra.buf = databuf;
+    good_ra.cap = 16;
+    struct udprecv_args bad_buf_ra = good_ra;
+    bad_buf_ra.buf = KPTR;
+    expect("udpsend-ip-kernel",
+           sys_udpsend((const unsigned char *)KPTR, &good_sa), EFAULT);
+    expect("udpsend-args-kernel",
+           sys_udpsend(good_ip, (struct udpsend_args *)KPTR), EFAULT);
+    expect("udpsend-args-unmapped",
+           sys_udpsend(good_ip, (struct udpsend_args *)UPTR), EFAULT);
+    expect("udpsend-data-kernel",
+           sys_udpsend(good_ip, &bad_data_sa), EFAULT);
+    expect("udpsend-data-unmapped",
+           sys_udpsend(good_ip, &bad_datau_sa), EFAULT);
+    expect("udprecv-args-kernel",
+           sys_udprecv(40001, (struct udprecv_args *)KPTR), EFAULT);
+    expect("udprecv-args-unmapped",
+           sys_udprecv(40001, (struct udprecv_args *)UPTR), EFAULT);
+    expect("udprecv-buf-kernel",
+           sys_udprecv(40001, &bad_buf_ra), EFAULT);
+
     /* No refused call emitted a packet: every
      * transmit counter is unchanged. */
     if (sys_netstat(&after) != 0) {

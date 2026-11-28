@@ -37,6 +37,25 @@ void net_gateway(uint8_t out[4]);
 /* Next hop for dst: gateway when off-link, else dst itself. */
 void net_route_ip(const uint8_t ip[4], uint8_t next_hop[4]);
 
+/* UDP datagrams for ring 3 (Phase 19 inc.3). net_udp_send
+ * transmits one datagram (checksum 0, like the stack's
+ * other UDP sends); a zero *src_port_io asks for an
+ * ephemeral port, written back on success. Ports 7
+ * (echo), 68 (DHCP) and DNS_CLIENT_PORT are reserved
+ * to kernel-internal consumers: net_udp_port_reserved
+ * names them, sends from them and claims on them are
+ * refused. net_udp_claim claims a local port for the
+ * ring-3 receive queue (a new port discards the old
+ * queue); net_udp_recv_poll dequeues one datagram,
+ * truncated to cap, 0 when the queue is empty. */
+int net_udp_port_reserved(uint16_t port);
+int net_udp_send(const uint8_t dst_ip[4], const uint8_t dst_mac[6],
+                 uint16_t *src_port_io, uint16_t dst_port,
+                 const uint8_t *data, uint16_t len);
+int net_udp_claim(uint16_t port);
+int net_udp_recv_poll(uint8_t *out, uint32_t cap,
+                      uint8_t src_ip[4], uint16_t *src_port);
+
 /* DNS resolver (Phase 9 inc.1), driven by SYS_NSLOOKUP. */
 int  net_dns_begin(const char *name, const uint8_t server_ip[4],
                    const uint8_t server_mac[6]);

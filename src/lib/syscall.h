@@ -101,6 +101,8 @@ long sys_setfg(long pgid);
 
 long sys_trywait(long pid);
 #define SYS_TRYWAIT 50
+#define SYS_UDPSEND 51
+#define SYS_UDPRECV 52
 void *sys_sbrk(long increment);
 void  sys_clear(void);
 long  sys_getpid(void);
@@ -178,6 +180,25 @@ struct tcpecho_args {
     unsigned int cap;
     char *out;
 };
+/* Phase 19: UDP datagrams. udpsend returns the source
+ * port used (src_port 0 asks for an ephemeral one) or
+ * -1; udprecv claims the port, waits for one datagram
+ * and fills src_ip/src_port; both return EFAULT (-3)
+ * on a bad pointer before anything is sent or claimed. */
+struct udpsend_args {
+    unsigned short dst_port;
+    unsigned short src_port;
+    const void *data;
+    unsigned int len;
+};
+struct udprecv_args {
+    void *buf;
+    unsigned int cap;
+    unsigned char src_ip[4];
+    unsigned short src_port;
+};
+long sys_udpsend(const unsigned char *ip, struct udpsend_args *args);
+long sys_udprecv(unsigned short port, struct udprecv_args *args);
 struct pfweights_out {
     int w[13];
     unsigned int pos;

@@ -1324,6 +1324,82 @@ static int64_t sys_tcpecho(uint64_t ip_va, uint64_t port,
     return (int64_t)total;
 }
 
+/* SYS_UDPSEND / SYS_UDPRECV (Phase 19 inc.3): UDP
+ * datagrams for ring 3. Both handlers are EFAULT-safe
+ * from birth on the inc-002 pattern: every user range
+ * is copied in or validated before any network action
+ * or state change, so a refused call emits nothing
+ * and claims nothing. */
+struct udpsend_args {
+    unsigned short dst_port;
+    unsigned short src_port;
+    const void *data;
+    unsigned int len;
+};
+struct udprecv_args {
+    void *buf;
+    unsigned int cap;
+    unsigned char src_ip[4];
+    unsigned short src_port;
+};
+
+static int64_t sys_udpsend(uint64_t ip_va, uint64_t args_va)
+{
+    uint8_t ip[4];
+    if (copy_from_user(ip, ip_va, 4)) return EFAULT;
+    struct udpsend_args a;
+    if (copy_from_user(&a, args_va, sizeof(a))) return EFAULT;
+    if (!a.data || a.len == 0 || a.len > 1024 || a.dst_port == 0)
+        return -1;
+    static uint8_t kbuf[1024];
+    if (copy_from_user(kbuf, (uint64_t)a.data, a.len))
+        return EFAULT;
+    if (a.src_port != 0 && net_udp_port_reserved(a.src_port))
+        return -1;
+    uint8_t hop[4];
+    net_route_ip(ip, hop);
+    uint8_t mac[6];
+    if (!resolve_mac(hop, mac)) return -1;
+    uint16_t sport = a.src_port;
+    if (net_udp_send(ip, mac, &sport, a.dst_port, kbuf,
+                     (uint16_t)a.len) != 0)
+        return -1;
+    return sport;
+}
+
+/* Claims the port (the claim persists after the call;
+ * claiming a different port discards the old queue),
+ * then blocks in 10-tick slices for up to ~30 s for
+ * one queued datagram. Reserved ports (7 echo, 68
+ * DHCP, the DNS client port) and port 0 are refused
+ * with -1 by net_udp_claim. */
+static int64_t sys_udprecv(uint64_t port, uint64_t args_va)
+{
+    struct udprecv_args a;
+    if (copy_from_user(&a, args_va, sizeof(a))) return EFAULT;
+    if (!a.buf || a.cap == 0 || a.cap > 1024) return -1;
+    if (!user_range_ok((uint64_t)a.buf, a.cap, 1)) return EFAULT;
+    if (net_udp_claim((uint16_t)port) != 0) return -1;
+    static uint8_t kbuf[1024];
+    uint8_t src_ip[4];
+    uint16_t src_port = 0;
+    for (int i = 0; i < 300; i++) {
+        int n = net_udp_recv_poll(kbuf, a.cap, src_ip, &src_port);
+        if (n > 0) {
+            if (copy_to_user((uint64_t)a.buf, kbuf, (uint64_t)n))
+                return EFAULT;
+            struct udprecv_args out = a;
+            for (int k = 0; k < 4; k++) out.src_ip[k] = src_ip[k];
+            out.src_port = src_port;
+            if (copy_to_user(args_va, &out, sizeof(out)))
+                return EFAULT;
+            return n;
+        }
+        sched_block_current((uint64_t)timer_ticks() + 10);
+    }
+    return -1;
+}
+
 /* SYS_BCACHE_SYNC: flush all dirty cache entries to disk. */
 static int64_t sys_bcache_sync(void)
 {
@@ -1514,6 +1590,8 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t arg1, uint64_t arg2, uint64_t arg
     case SYS_SETPGID: return sys_setpgid(arg1, arg2);
     case SYS_SETFG:   return sys_setfg(arg1);
     case SYS_TRYWAIT: return sys_trywait(arg1);
+    case SYS_UDPSEND: return sys_udpsend(arg1, arg2);
+    case SYS_UDPRECV: return sys_udprecv(arg1, arg2);
     case SYS_CLOSE:   return sys_close(arg1);
     case SYS_READDIR: return sys_readdir(arg1, arg2);
     case SYS_TIME:    return sys_time(arg1);

@@ -720,6 +720,49 @@ static void cmd_tcpecho(const char *arg)
     out[n] = 0;
     puts_u(out); puts_u("\r\n");
 }
+/* udpecho <ip> <port> <text>: one UDP round trip
+ * (Phase 19 inc.3). Sends from an ephemeral port,
+ * then claims that port and waits for the reply. */
+static void cmd_udpecho(const char *arg)
+{
+    char ipbuf[24];
+    int i = 0;
+    while (arg[i] && arg[i] != ' ' && i < 23) { ipbuf[i] = arg[i]; i++; }
+    ipbuf[i] = 0;
+    unsigned char ip[4];
+    if (!parse_ip(ipbuf, ip) || arg[i] != ' ') {
+        puts_u("usage: udpecho <ip> <port> <text>\r\n");
+        return;
+    }
+    const char *p = arg + i + 1;
+    int port = 0, ndig = 0;
+    while (*p >= '0' && *p <= '9' && ndig < 5) { port = port * 10 + (*p - '0'); p++; ndig++; }
+    if (*p != ' ' || port == 0 || port > 65535) {
+        puts_u("usage: udpecho <ip> <port> <text>\r\n");
+        return;
+    }
+    p++;
+    unsigned int tlen = 0;
+    while (p[tlen]) tlen++;
+    if (tlen == 0 || tlen > 1024) { puts_u("usage: udpecho <ip> <port> <text>\r\n"); return; }
+    struct udpsend_args sa;
+    sa.dst_port = (unsigned short)port;
+    sa.src_port = 0;
+    sa.data = p;
+    sa.len = tlen;
+    long sport = sys_udpsend(ip, &sa);
+    if (sport < 0) { puts_u("udpecho: send failed\r\n"); return; }
+    static char out[1025];
+    struct udprecv_args ra;
+    ra.buf = out;
+    ra.cap = 1024;
+    long n = sys_udprecv((unsigned short)sport, &ra);
+    if (n < 0) { puts_u("udpecho: no reply\r\n"); return; }
+    out[n] = 0;
+    puts_u(out);
+    puts_u("\r\n");
+}
+
 /* httpget <host> <path>: HTTP/1.0 GET over TCP (Phase 9 inc.3).
  * Resolves the host with DNS when it is not a dotted quad, then
  * runs the whole exchange through SYS_TCPECHO. */
@@ -2509,6 +2552,7 @@ static void dispatch_command(const char *cmd, const char *arg,
     if (streq(cmd, "dhcp")) { cmd_dhcp(); return; }
     if (streq(cmd, "nslookup")) { cmd_nslookup(arg); return; }
     if (streq(cmd, "tcpecho")) { cmd_tcpecho(arg); return; }
+    if (streq(cmd, "udpecho")) { cmd_udpecho(arg); return; }
     if (streq(cmd, "tcplisten")) { cmd_tcplisten(arg); return; }
     if (streq(cmd, "tcpechosrv")) { cmd_tcpechosrv(arg); return; }
     if (streq(cmd, "httpd")) { cmd_httpd(arg); return; }
@@ -2689,7 +2733,7 @@ static void dispatch_command(const char *cmd, const char *arg,
     }
 
     if (streq(cmd, "help")) {
-        puts_u("commands: ls, cat <file>, date, exec <prog> [arg...], getpid, sched, trace, policy <0|1|2>, pftrace, pfpolicy <0|1>, iotrace, acctrace, bcachestat, dmastat, wstat, sync, write, append, rm, mv, netstat, netsend, ping, dhcp, nslookup, tcpecho, httpget, prefetch <0|1|2|3|4>, pfweights, memtest, pf, jobs, fg, clear, exit\r\n");
+        puts_u("commands: ls, cat <file>, date, exec <prog> [arg...], getpid, sched, trace, policy <0|1|2>, pftrace, pfpolicy <0|1>, iotrace, acctrace, bcachestat, dmastat, wstat, sync, write, append, rm, mv, netstat, netsend, ping, dhcp, nslookup, tcpecho, udpecho, httpget, prefetch <0|1|2|3|4>, pfweights, memtest, pf, jobs, fg, clear, exit\r\n");
         return;
     }
 
