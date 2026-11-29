@@ -155,6 +155,26 @@ void _start(long argc, char **argv)
     expect("udprecv-buf-kernel",
            sys_udprecv(40001, &bad_buf_ra), EFAULT);
 
+    /* SYS_DNSQUERY (Phase 19 inc.5), EFAULT-safe
+     * from birth: bad name, args and nested out
+     * pointers refuse before any resolver state is
+     * touched or any packet is sent. */
+    struct dnsquery_args good_qa;
+    good_qa.qtype = 16;
+    good_qa.out = databuf;
+    good_qa.cap = 64;
+    struct dnsquery_args bad_out_qa = good_qa;
+    bad_out_qa.out = (char *)KPTR;
+    expect("dnsquery-name-kernel",
+           sys_dnsquery((const char *)KPTR, good_ip, &good_qa), EFAULT);
+    expect("dnsquery-name-unmapped",
+           sys_dnsquery((const char *)UPTR, good_ip, &good_qa), EFAULT);
+    expect("dnsquery-args-kernel",
+           sys_dnsquery("example.com", good_ip,
+                        (struct dnsquery_args *)KPTR), EFAULT);
+    expect("dnsquery-out-kernel",
+           sys_dnsquery("example.com", good_ip, &bad_out_qa), EFAULT);
+
     /* No refused call emitted a packet: every
      * transmit counter is unchanged. */
     if (sys_netstat(&after) != 0) {

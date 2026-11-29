@@ -1115,6 +1115,74 @@ static int64_t sys_nslookup(uint64_t name_va, uint64_t server_va,
     return -6;   /* timeout: the ~4 s budget covers the whole chain */
 }
 
+/* SYS_DNSQUERY (Phase 19 inc.5): one DNS string
+ * query (TXT 16, MX 15, CNAME 5). EFAULT-safe from
+ * birth, in the inc.2 pattern: the args struct,
+ * the name and the server are copied in and the
+ * out range is validated for the full cap BEFORE
+ * any resolver state is touched or any packet is
+ * sent; an unsupported qtype returns -1 just as
+ * early. The formatted string is staged in a
+ * kernel buffer and copied out whole, only on
+ * success: a result that does not fit cap returns
+ * -1 with out untouched. Outcomes mirror
+ * SYS_NSLOOKUP (0 is replaced by the string
+ * length): length, EFAULT, -4 NXDOMAIN, -5 no
+ * record, -6 timeout, -1 other. */
+struct dnsquery_args {
+    long qtype;
+    char *out;
+    long cap;
+};
+
+static int64_t sys_dnsquery(uint64_t name_va, uint64_t server_va,
+                            uint64_t args_va)
+{
+    struct dnsquery_args a;
+    if (copy_from_user(&a, args_va, sizeof(a))) return EFAULT;
+    char name[128];
+    long nl = copy_string_from_user(name, name_va, sizeof(name));
+    if (nl == EFAULT) return EFAULT;
+    if (nl == 0) return -1;
+    if (a.qtype != 16 && a.qtype != 15 && a.qtype != 5) return -1;
+    if (a.cap < 1) return -1;   /* nothing fits, not even "" + NUL */
+    if (!user_range_ok((uint64_t)(uintptr_t)a.out, (uint64_t)a.cap, 1))
+        return EFAULT;
+    uint8_t server[4];
+    if (server_va) {
+        if (copy_from_user(server, server_va, 4)) return EFAULT;
+    } else {
+        net_dns_server(server);
+    }
+    int zero = 1;
+    for (int k = 0; k < 4; k++) if (server[k]) zero = 0;
+    if (zero) return -1;
+    uint8_t hop[4];
+    net_route_ip(server, hop);
+    uint8_t mac[6];
+    if (!resolve_mac(hop, mac)) return -1;
+    if (net_dns_str_begin(name, server, mac, (uint16_t)a.qtype) != 0)
+        return -1;
+    static char kbuf[2048];
+    for (int j = 0; j < 40; j++) {
+        int r = net_dns_str_poll(kbuf, sizeof(kbuf));
+        if (r == 1) {
+            long len = 0;
+            while (len < (long)sizeof(kbuf) && kbuf[len]) len++;
+            if (len + 1 > a.cap) return -1;   /* write nothing */
+            if (copy_to_user((uint64_t)(uintptr_t)a.out, kbuf,
+                             (uint64_t)(len + 1)))
+                return EFAULT;
+            return len;
+        }
+        if (r == -4) return -4;
+        if (r == -5) return -5;
+        if (r < 0) return -1;
+        sched_block_current((uint64_t)timer_ticks() + 10);
+    }
+    return -6;
+}
+
 /* SYS_TCPECHO (Phase 9): one TCP exchange. Connects to ip:port,
  * sends args->data, collects the reply into args->out until the
  * peer closes or the buffer fills, then closes. Returns the
@@ -1592,6 +1660,7 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t arg1, uint64_t arg2, uint64_t arg
     case SYS_SETPGID: return sys_setpgid(arg1, arg2);
     case SYS_SETFG:   return sys_setfg(arg1);
     case SYS_TRYWAIT: return sys_trywait(arg1);
+    case SYS_DNSQUERY: return sys_dnsquery(arg1, arg2, arg3);
     case SYS_UDPSEND: return sys_udpsend(arg1, arg2);
     case SYS_UDPRECV: return sys_udprecv(arg1, arg2);
     case SYS_CLOSE:   return sys_close(arg1);

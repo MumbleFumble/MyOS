@@ -103,6 +103,7 @@ long sys_trywait(long pid);
 #define SYS_TRYWAIT 50
 #define SYS_UDPSEND 51
 #define SYS_UDPRECV 52
+#define SYS_DNSQUERY 53
 void *sys_sbrk(long increment);
 void  sys_clear(void);
 long  sys_getpid(void);
@@ -263,6 +264,22 @@ long sys_tcpecho(const unsigned char *ip, unsigned short port,
 #define NS_TIMEOUT  (-6)   /* no completing response in ~4 s */
 long sys_nslookup(const char *name, const unsigned char *server,
                   unsigned char out[4]);
+/* sys_dnsquery (Phase 19 inc.5): query a string
+ * record type (qtype 16 TXT, 15 MX, 5 CNAME) and
+ * receive the formatted record as a NUL-terminated
+ * string in out (capacity cap). Returns the string
+ * length on success; NS_NXDOMAIN / NS_NORECORD /
+ * NS_TIMEOUT for those outcomes, EFAULT (-3) on a
+ * bad pointer, -1 otherwise (including an
+ * unsupported qtype and a result that does not
+ * fit cap — in both cases out is not written). */
+struct dnsquery_args {
+    long qtype;
+    char *out;
+    long cap;
+};
+long sys_dnsquery(const char *name, const unsigned char *server,
+                  struct dnsquery_args *args);
 long sys_dma_stat(unsigned long *dma, unsigned long *err, unsigned long *pio);
 long sys_wstat(unsigned long *dma, unsigned long *err, unsigned long *pio);
 long sys_raw_sector(unsigned long idx, void *buf, long is_write);

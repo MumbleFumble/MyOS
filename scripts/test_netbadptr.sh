@@ -2,7 +2,7 @@
 # Phase 19 inc.2: every network syscall that takes a
 # user pointer refuses unmapped and kernel-range
 # pointers with EFAULT (-3), before any network
-# action. user/netbad.c runs the battery (31 checks)
+# action. user/netbad.c runs the battery (35 checks)
 # and proves with the netstat transmit counters that
 # no refused call emitted a packet; the shell must
 # stay alive and keep answering afterwards.
@@ -82,7 +82,7 @@ wait_for_count "netbad: done" 1 || fail "netbad did not finish"
 type_word "frobnicate zz"
 wait_for_count "echo: frobnicate zz" 1 || fail "shell not alive after netbad"
 
-check "netbad: ok" 31
+check "netbad: ok" 35
 check "netbad: FAIL" 0
 check "netbad: quiet" 1
 check "netbad: pid stable" 1

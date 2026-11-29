@@ -346,6 +346,14 @@ sys_udprecv:
     int  0x80
     ret
 
+/* long sys_dnsquery(const char *name, const unsigned char *server,
+ *                   struct dnsquery_args *args) */
+.global sys_dnsquery
+sys_dnsquery:
+    mov  rax, 53        /* SYS_DNSQUERY */
+    int  0x80
+    ret
+
 /* long sys_prefetch_policy(long index) */
 .global sys_prefetch_policy
 sys_prefetch_policy:

@@ -526,6 +526,47 @@ static void cmd_nslookup(const char *arg)
     }
     puts_u(name); puts_u(" = "); print_ip(out); puts_u("\r\n");
 }
+/* dnsquery <txt|mx|cname> <name> [server]: resolve a
+ * DNS string record (Phase 19 inc.5). */
+static void cmd_dnsquery(const char *arg)
+{
+    char tw[8];
+    int i = 0;
+    while (arg[i] && arg[i] != ' ' && i < 7) { tw[i] = arg[i]; i++; }
+    tw[i] = 0;
+    long qt;
+    if (streq(tw, "txt")) qt = 16;
+    else if (streq(tw, "mx")) qt = 15;
+    else if (streq(tw, "cname")) qt = 5;
+    else {
+        puts_u("usage: dnsquery <txt|mx|cname> <name> [server]\r\n");
+        return;
+    }
+    if (arg[i] != ' ') {
+        puts_u("usage: dnsquery <txt|mx|cname> <name> [server]\r\n");
+        return;
+    }
+    const char *rest = arg + i + 1;
+    char name[128];
+    int j = 0;
+    while (rest[j] && rest[j] != ' ' && j < 127) { name[j] = rest[j]; j++; }
+    name[j] = 0;
+    unsigned char server[4];
+    const unsigned char *sv = 0;
+    if (rest[j] == ' ' && parse_ip(rest + j + 1, server))
+        sv = server;
+    static char out[512];
+    struct dnsquery_args a;
+    a.qtype = qt;
+    a.out = out;
+    a.cap = (long)sizeof(out);
+    long r = sys_dnsquery(name, sv, &a);
+    if (r == NS_NXDOMAIN) { puts_u("dnsquery: no such name\r\n"); return; }
+    if (r == NS_NORECORD) { puts_u("dnsquery: no record\r\n"); return; }
+    if (r == NS_TIMEOUT) { puts_u("dnsquery: timed out\r\n"); return; }
+    if (r < 0) { puts_u("dnsquery: failed\r\n"); return; }
+    puts_u(name); puts_u(" = "); puts_u(out); puts_u("\r\n");
+}
 /* tcpecho <ip> <port> <text>: one TCP round trip (Phase 9). */
 static void cmd_tcplisten(const char *arg)
 {
@@ -2555,6 +2596,7 @@ static void dispatch_command(const char *cmd, const char *arg,
     if (streq(cmd, "ping")) { cmd_ping(arg); return; }
     if (streq(cmd, "dhcp")) { cmd_dhcp(); return; }
     if (streq(cmd, "nslookup")) { cmd_nslookup(arg); return; }
+    if (streq(cmd, "dnsquery")) { cmd_dnsquery(arg); return; }
     if (streq(cmd, "tcpecho")) { cmd_tcpecho(arg); return; }
     if (streq(cmd, "udpecho")) { cmd_udpecho(arg); return; }
     if (streq(cmd, "tcplisten")) { cmd_tcplisten(arg); return; }
@@ -2737,7 +2779,7 @@ static void dispatch_command(const char *cmd, const char *arg,
     }
 
     if (streq(cmd, "help")) {
-        puts_u("commands: ls, cat <file>, date, exec <prog> [arg...], getpid, sched, trace, policy <0|1|2>, pftrace, pfpolicy <0|1>, iotrace, acctrace, bcachestat, dmastat, wstat, sync, write, append, rm, mv, netstat, netsend, ping, dhcp, nslookup, tcpecho, udpecho, httpget, prefetch <0|1|2|3|4>, pfweights, memtest, pf, jobs, fg, clear, exit\r\n");
+        puts_u("commands: ls, cat <file>, date, exec <prog> [arg...], getpid, sched, trace, policy <0|1|2>, pftrace, pfpolicy <0|1>, iotrace, acctrace, bcachestat, dmastat, wstat, sync, write, append, rm, mv, netstat, netsend, ping, dhcp, nslookup, dnsquery, tcpecho, udpecho, httpget, prefetch <0|1|2|3|4>, pfweights, memtest, pf, jobs, fg, clear, exit\r\n");
         return;
     }
 

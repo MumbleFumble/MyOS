@@ -82,6 +82,13 @@
 #define SYS_UDPRECV 52       /* udprecv(port, args) -> bytes received
                               * or -1, EFAULT on a bad pointer
                               * (Phase 19) */
+#define SYS_DNSQUERY 53      /* dnsquery(name, server_or_0, args):
+                              * string length on success, -3 EFAULT,
+                              * -4 NXDOMAIN, -5 no record, -6 timeout,
+                              * -1 other (incl. unsupported qtype and
+                              * a result that does not fit cap; out is
+                              * written only on success, whole)
+                              * (Phase 19 inc.5) */
 
 /* Scheduling policy indices for SYS_SETPOLICY */
 #define SCHED_POLICY_RR  0   /* round-robin (default)   */

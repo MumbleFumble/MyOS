@@ -62,7 +62,10 @@ int net_udp_recv_poll(uint8_t *out, uint32_t cap,
  * of the CNAME chain, -1 other error. */
 int  net_dns_begin(const char *name, const uint8_t server_ip[4],
                    const uint8_t server_mac[6]);
-int  net_dns_poll(uint8_t out_ip[4]);   /* 1 done, 0 waiting, -1 error */
+int  net_dns_poll(uint8_t out_ip[4]);
+int  net_dns_str_begin(const char *name, const uint8_t server_ip[4],
+                       const uint8_t server_mac[6], uint16_t qtype);
+int  net_dns_str_poll(char *out, uint32_t cap);   /* 1 done, 0 waiting, -1 error */
 void net_dns_server(uint8_t out[4]);    /* from DHCP, else 0.0.0.0 */
 
 /* TCP client (Phase 9 inc.2), driven by SYS_TCPECHO. */

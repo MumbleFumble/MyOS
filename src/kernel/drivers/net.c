@@ -549,6 +549,17 @@ static char dns_cur[128];     /* the name the in-flight query asks for */
 static uint8_t dns_server_ip[4];
 static uint8_t dns_server_mac[6];
 static int dns_hops;          /* CNAME hops followed, this resolution */
+/* String mode (Phase 19 inc.5): SYS_DNSQUERY asks
+ * for TXT/MX/CNAME and receives the formatted
+ * record as a string. String results are never
+ * cached and never touch the A cache. */
+static int dns_mode;          /* 0 = A, 1 = string */
+static uint16_t dns_qtype;    /* requested type in string mode */
+static uint16_t dns_wire_qtype = 1;  /* QTYPE of the in-flight query */
+static char dns_str[2048];
+static uint32_t dns_str_len;
+static int dns_read_name(const uint8_t *p, uint32_t len, uint32_t off,
+                         char *out, uint32_t outcap, uint32_t *next);
 #define DNS_MAX_HOPS 8
 static char dns_chain[DNS_MAX_HOPS + 1][128];  /* names visited */
 static int dns_chain_n;
@@ -594,7 +605,8 @@ static int dns_send_query(const char *name)
         c = (*dot == '.') ? dot + 1 : dot;
     }
     q[o++] = 0;
-    q[o++] = 0; q[o++] = 1;                /* QTYPE A */
+    q[o++] = (uint8_t)(dns_wire_qtype >> 8);
+    q[o++] = (uint8_t)dns_wire_qtype;      /* QTYPE (Phase 19 inc.5) */
     q[o++] = 0; q[o++] = 1;                /* QCLASS IN */
     uint16_t qlen = (uint16_t)o;
     static uint8_t udp[8 + 320];
@@ -623,6 +635,8 @@ int net_dns_begin(const char *name, const uint8_t server_ip[4],
     dns_chain[0][vi] = 0;
     dns_chain_n = 1;
     dns_hops = 0;
+    dns_mode = 0;
+    dns_wire_qtype = 1;
     ip_copy(dns_server_ip, server_ip);
     mac_copy(dns_server_mac, server_mac);
     uint32_t now = (uint32_t)timer_ticks();
@@ -648,6 +662,105 @@ int net_dns_poll(uint8_t out_ip[4])
         return 1;
     }
     return dns_state < 0 ? dns_state : 0;
+}
+
+/* String-mode begin (Phase 19 inc.5): same chain
+ * machinery as net_dns_begin, but the query
+ * carries qtype and the A cache is neither read
+ * nor written. */
+int net_dns_str_begin(const char *name, const uint8_t server_ip[4],
+                      const uint8_t server_mac[6], uint16_t qtype)
+{
+    int ni = 0;
+    while (name[ni] && ni < 127) { dns_qname[ni] = name[ni]; ni++; }
+    dns_qname[ni] = 0;
+    int ci = 0;
+    while (name[ci] && ci < 127) { dns_cur[ci] = name[ci]; ci++; }
+    dns_cur[ci] = 0;
+    int vi = 0;
+    while (name[vi] && vi < 127) { dns_chain[0][vi] = name[vi]; vi++; }
+    dns_chain[0][vi] = 0;
+    dns_chain_n = 1;
+    dns_hops = 0;
+    dns_mode = 1;
+    dns_qtype = qtype;
+    dns_wire_qtype = qtype;
+    dns_str_len = 0;
+    ip_copy(dns_server_ip, server_ip);
+    mac_copy(dns_server_mac, server_mac);
+    return dns_send_query(name);
+}
+
+/* 1 = done (the formatted string, NUL-terminated,
+ * is copied to out), 0 = waiting, -4/-5/-1 as
+ * net_dns_poll. */
+int net_dns_str_poll(char *out, uint32_t cap)
+{
+    if (dns_state == 2) {
+        if (dns_str_len + 1 > cap) return -1;
+        for (uint32_t i = 0; i < dns_str_len; i++) out[i] = dns_str[i];
+        out[dns_str_len] = 0;
+        return 1;
+    }
+    return dns_state < 0 ? dns_state : 0;
+}
+
+/* Format a TXT record's RDATA: the character-
+ * strings concatenated in order, no separator.
+ * Malformed RDATA or an over-long result is -1. */
+static int dns_fmt_txt(const uint8_t *p, uint32_t rdata, uint16_t rdlen)
+{
+    uint32_t o = 0, w = 0;
+    while (o < rdlen) {
+        uint8_t sl = p[rdata + o];
+        if (o + 1 + sl > rdlen) return -1;
+        if (w + sl >= sizeof(dns_str)) return -1;
+        for (uint8_t i = 0; i < sl; i++)
+            dns_str[w++] = (char)p[rdata + o + 1 + i];
+        o += 1 + sl;
+    }
+    dns_str[w] = 0;
+    dns_str_len = w;
+    return 0;
+}
+
+/* Format an MX record: "<pref decimal> <exchange>". */
+static int dns_fmt_mx(const uint8_t *p, uint32_t len, uint32_t rdata,
+                      uint16_t rdlen)
+{
+    if (rdlen < 3) return -1;
+    unsigned pref = be16(p + rdata);
+    char rev[8];
+    int ri = 0;
+    if (pref == 0) rev[ri++] = '0';
+    while (pref) { rev[ri++] = (char)('0' + (pref % 10)); pref /= 10; }
+    uint32_t w = 0;
+    while (ri) dns_str[w++] = rev[--ri];
+    dns_str[w++] = ' ';
+    char nm[128];
+    uint32_t dummy;
+    if (dns_read_name(p, len, rdata + 2, nm, sizeof(nm), &dummy) < 0)
+        return -1;
+    for (int i = 0; nm[i]; i++) {
+        if (w + 1 >= sizeof(dns_str)) return -1;
+        dns_str[w++] = nm[i];
+    }
+    dns_str[w] = 0;
+    dns_str_len = w;
+    return 0;
+}
+
+/* Format a CNAME record: the expanded target name. */
+static int dns_fmt_cname(const uint8_t *p, uint32_t len, uint32_t rdata)
+{
+    uint32_t dummy;
+    if (dns_read_name(p, len, rdata, dns_str, sizeof(dns_str),
+                      &dummy) < 0)
+        return -1;
+    uint32_t w = 0;
+    while (dns_str[w]) w++;
+    dns_str_len = w;
+    return 0;
 }
 
 static int dns_name_ieq(const char *a, const char *b)
@@ -761,7 +874,7 @@ static void dns_input(const uint8_t *udp, uint32_t ulen)
     for (;;) {
         /* One scan of the answer section for cur. */
         uint32_t ao = ans_off;
-        int have_a = 0;
+        int have_match = 0;
         uint8_t a_ip[4];
         uint32_t a_ttl = 0;
         int have_cname = 0;
@@ -780,10 +893,22 @@ static void dns_input(const uint8_t *udp, uint32_t ulen)
             uint32_t rdata = noff + 10;
             if (rdata + rdlen > len) { dns_state = -1; return; }
             if (dns_name_ieq(owner, cur)) {
-                if (type == 1 && rdlen == 4) {
+                if (dns_mode == 0 && type == 1 && rdlen == 4) {
                     ip_copy(a_ip, p + rdata);
                     a_ttl = ttl;
-                    have_a = 1;
+                    have_match = 1;
+                    break;
+                }
+                if (dns_mode == 1 && type == dns_qtype) {
+                    /* The requested string record, owned
+                     * by the name the chain reached:
+                     * format it (first match wins). */
+                    int fr;
+                    if (type == 16) fr = dns_fmt_txt(p, rdata, rdlen);
+                    else if (type == 15) fr = dns_fmt_mx(p, len, rdata, rdlen);
+                    else fr = dns_fmt_cname(p, len, rdata);
+                    if (fr < 0) { dns_state = -1; return; }
+                    have_match = 1;
                     break;
                 }
                 if (type == 5 && !have_cname) {
@@ -798,7 +923,11 @@ static void dns_input(const uint8_t *udp, uint32_t ulen)
             }
             ao = rdata + rdlen;
         }
-        if (have_a) {
+        if (have_match) {
+            if (dns_mode == 1) {
+                dns_state = 2;   /* string result, never cached */
+                return;
+            }
             ip_copy(dns_result_ip, a_ip);
             dns_state = 2;
             if (a_ttl > 0) {   /* cache under the ORIGINAL name */
