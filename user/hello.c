@@ -572,9 +572,9 @@ static void cmd_tcplisten(const char *arg)
 {
     char buf[16];
     int port = 0;
-    int i = 0;
-    while (arg[i] >= '0' && arg[i] <= '9') { port = port * 10 + (arg[i] - '0'); i++; }
-    if (i == 0 || port == 0 || port > 65535) {
+    int i = 0, ndig = 0;
+    while (arg[i] >= '0' && arg[i] <= '9' && ndig < 5) { port = port * 10 + (arg[i] - '0'); i++; ndig++; }
+    if (i == 0 || (arg[i] >= '0' && arg[i] <= '9') || port == 0 || port > 65535) {
         puts_u("usage: tcplisten <port>\r\n");
         return;
     }
@@ -594,9 +594,9 @@ static void cmd_tcpechosrv(const char *arg)
 {
     char buf[16];
     int port = 0;
-    int i = 0;
-    while (arg[i] >= '0' && arg[i] <= '9') { port = port * 10 + (arg[i] - '0'); i++; }
-    if (i == 0 || port == 0 || port > 65535) {
+    int i = 0, ndig = 0;
+    while (arg[i] >= '0' && arg[i] <= '9' && ndig < 5) { port = port * 10 + (arg[i] - '0'); i++; ndig++; }
+    if (i == 0 || (arg[i] >= '0' && arg[i] <= '9') || port == 0 || port > 65535) {
         puts_u("usage: tcpechosrv <port>\r\n");
         return;
     }
@@ -681,8 +681,12 @@ static void cmd_httpd(const char *arg)
 {
     char buf[16];
     int port = 0;
-    int i = 0;
-    while (arg[i] >= '0' && arg[i] <= '9') { port = port * 10 + (arg[i] - '0'); i++; }
+    int i = 0, ndig = 0;
+    while (arg[i] >= '0' && arg[i] <= '9' && ndig < 5) { port = port * 10 + (arg[i] - '0'); i++; ndig++; }
+    if (arg[i] >= '0' && arg[i] <= '9') {
+        puts_u("usage: httpd <port> <file>\r\n");
+        return;
+    }
     while (arg[i] == ' ') i++;
     const char *fname = arg + i;
     if (port == 0 || port > 65535 || !fname[0]) {
@@ -747,8 +751,8 @@ static void cmd_tcpecho(const char *arg)
         return;
     }
     const char *p = arg + i + 1;
-    int port = 0;
-    while (*p >= '0' && *p <= '9') { port = port * 10 + (*p - '0'); p++; }
+    int port = 0, ndig = 0;
+    while (*p >= '0' && *p <= '9' && ndig < 5) { port = port * 10 + (*p - '0'); p++; ndig++; }
     if (*p != ' ' || port == 0 || port > 65535) {
         puts_u("usage: tcpecho <ip> <port> <text>\r\n");
         return;
@@ -811,9 +815,16 @@ static void cmd_udpecho(const char *arg)
 /* httpget <host> <path>: HTTP/1.0 GET over TCP (Phase 9 inc.3).
  * Resolves the host with DNS when it is not a dotted quad, then
  * runs the whole exchange through SYS_TCPECHO. */
-static int sput(char *dst, int o, const char *s)
+/* Append s at dst[o], never writing at or past
+ * dst[cap] (the caller reserves that byte for the
+ * terminating NUL). Returns the new offset, or -1
+ * if s did not fit whole (Phase 19 inc.8). */
+static int sput(char *dst, int cap, int o, const char *s)
 {
-    while (*s) dst[o++] = *s++;
+    while (*s) {
+        if (o >= cap) return -1;
+        dst[o++] = *s++;
+    }
     return o;
 }
 
@@ -835,11 +846,12 @@ static void cmd_httpget(const char *arg)
     }
     static char req[512];
     int o = 0;
-    o = sput(req, o, "GET ");
-    o = sput(req, o, path);
-    o = sput(req, o, " HTTP/1.0\r\nHost: ");
-    o = sput(req, o, host);
-    o = sput(req, o, "\r\n\r\n");
+    o = sput(req, 511, o, "GET ");
+    if (o >= 0) o = sput(req, 511, o, path);
+    if (o >= 0) o = sput(req, 511, o, " HTTP/1.0\r\nHost: ");
+    if (o >= 0) o = sput(req, 511, o, host);
+    if (o >= 0) o = sput(req, 511, o, "\r\n\r\n");
+    if (o < 0) { puts_u("httpget: request too long\r\n"); return; }
     req[o] = 0;
     static char out[4096];
     struct tcpecho_args a;
