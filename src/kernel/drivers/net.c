@@ -1243,6 +1243,7 @@ struct tcp_conn {
     uint32_t rto_base, rto;
     uint32_t tx_time;
     int tx_rexmit;
+    int synack_retries;   /* tick SYN-ACK retransmits (inc.7) */
     uint32_t fin_time;
     /* Last receive window this connection advertised (Phase
      * 15 inc.4); the read path compares against it to decide
@@ -1380,6 +1381,14 @@ static void tcp_send_seg(struct tcp_conn *c, uint8_t flags,
 #define TCP_SEG         TCP_TX_CAP
 #define TCP_CWND_MAX    65535u
 #define TCP_SSTHRESH_INIT 65535u   /* slow start until the first loss */
+/* Timer-driven SYN-ACK retransmits per half-open
+ * slot before the server tick frees it (Phase 19
+ * inc.7; the Linux tcp_synack_retries precedent).
+ * With RTO_INIT 100 ticks doubling per retransmit
+ * to the 6000 cap, the worst-case half-open
+ * lifetime is 100+200+400+800+1600+3200 = 6300
+ * ticks (~63 s) from the SYN. */
+#define TCP_SYNACK_RETRIES 5
 #define TCP_RTO_INIT 100
 #define TCP_RTO_MIN 20
 #define TCP_RTO_MAX 6000
@@ -1883,6 +1892,7 @@ static void tcp_slot_free(struct tcp_conn *c)
 {
     c->state = TCP_CLOSED;
     c->is_server = 0;
+    c->synack_retries = 0;
     c->rx_len = 0;
     c->tx_len = 0;
     c->fin_queued = 0;
@@ -2071,12 +2081,21 @@ void net_tcp_server_tick(void)
         if (c->state == TCP_SYN_RCVD) {
             if (now - c->tx_time < tcp_rto(c))
                 continue;
+            if (c->synack_retries >= TCP_SYNACK_RETRIES) {
+                /* Half-open expiry (Phase 19 inc.7):
+                 * the retransmit budget is spent, so
+                 * the slot frees itself. Silent: no
+                 * segment is sent. */
+                tcp_slot_free(c);
+                continue;
+            }
             uint32_t save = c->snd_nxt;
             c->snd_nxt = c->snd_una;
             tcp_send_seg(c, TCP_F_SYN | TCP_F_ACK, 0, 0);
             c->snd_nxt = save;
             c->tx_time = now;
             c->tx_rexmit = 1;
+            c->synack_retries++;
             tcp_backoff(c);
         } else {
             /* Full data-then-FIN retransmit for the accepted
@@ -2151,6 +2170,7 @@ static void tcp_input(const uint8_t *f, uint16_t len, uint16_t ip_total)
                     ns->fin_queued = 0;
                     ns->peer_fin = 0;
                     ns->error = 0;
+                    ns->synack_retries = 0;
                     ns->is_server = 1;
                     tcp_re_clear(ns);
                     tcp_rtt_init(ns);
