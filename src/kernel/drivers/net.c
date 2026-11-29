@@ -345,6 +345,16 @@ int net_ping_result(uint32_t *rtt_ticks)
  * it, and the ACK commits our_ip/mask/gw/dns. */
 static volatile int dhcp_state = 0;   /* 0 idle, 1 discover, 2 request, 3 bound, -1 nak */
 static volatile int dhcp_have_offer = 0;
+/* Unpredictable transaction IDs (Phase 19 inc.6):
+ * net_random_id draws from SipHash-2-4 keyed by
+ * the TSC-harvested boot secret (the Phase 13 ISN
+ * machinery below), over a monotonic counter and
+ * a per-protocol domain separator. Defined with
+ * the ISN code; declared here for DHCP and DNS. */
+#define NET_ID_DOMAIN_DNS  0x444E530000000000ull   /* "DNS" */
+#define NET_ID_DOMAIN_DHCP 0x4448435000000000ull   /* "DHCP" */
+static uint32_t net_random_id(uint64_t domain);
+
 static uint32_t dhcp_xid = 0;
 static uint8_t dhcp_offer_ip[4];
 static uint8_t dhcp_server_ip[4];
@@ -392,7 +402,7 @@ static void dhcp_send(uint8_t msg_type)
 
 void net_dhcp_start(void)
 {
-    dhcp_xid = (uint32_t)timer_ticks() ^ 0x4D590000u;
+    dhcp_xid = net_random_id(NET_ID_DOMAIN_DHCP);
     dhcp_have_offer = 0;
     dhcp_lease_secs = 0;
     dhcp_opt_lease = 0;
@@ -410,7 +420,7 @@ void net_dhcp_tick(void)
     if (dhcp_state == 3 && elapsed >= lease_ticks / 2) {
         /* T1: ask the server to renew (broadcast REQUEST, as at
          * bind time; servers that ACK the bind ACK this too). */
-        dhcp_xid = (uint32_t)timer_ticks() ^ 0x4D590000u;
+        dhcp_xid = net_random_id(NET_ID_DOMAIN_DHCP);
         ip_copy(dhcp_offer_ip, our_ip);
         dhcp_state = 4;
         dhcp_send(3);
@@ -587,7 +597,15 @@ static int dns_name_eq(const char *a, const char *b)
 static int dns_send_query(const char *name)
 {
     static uint8_t q[320];
-    uint16_t id = (uint16_t)(timer_ticks() ^ 0xD355u);
+    /* Fresh unpredictable ID per query (Phase 19
+     * inc.6). The redraw loop guarantees it differs
+     * from the previous query's ID, so a stale
+     * response to that query can never be accepted
+     * as this one's answer. */
+    uint16_t id;
+    do {
+        id = (uint16_t)net_random_id(NET_ID_DOMAIN_DNS);
+    } while (id == dns_id);
     q[0] = (uint8_t)(id >> 8); q[1] = (uint8_t)id;
     q[2] = 0x01; q[3] = 0x00;              /* RD set */
     q[4] = 0; q[5] = 1;                    /* QDCOUNT = 1 */
@@ -1561,6 +1579,15 @@ static void tcp_isn_seed(void)
     isn_k0 = siphash_2w(a, b);           /* whiten the key */
     isn_k1 = siphash_2w(b, a);
     isn_ready = 1;
+}
+
+static uint64_t net_id_ctr;
+
+static uint32_t net_random_id(uint64_t domain)
+{
+    if (!isn_ready) tcp_isn_seed();
+    net_id_ctr++;
+    return (uint32_t)siphash_2w(net_id_ctr, domain);
 }
 
 static uint32_t ip4_word(const uint8_t ip[4])
