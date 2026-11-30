@@ -1478,7 +1478,6 @@ static int64_t sys_tcpaccept(uint64_t out_va)
                 return EFAULT;
             return 0;
         }
-        net_tcp_server_tick();
         sched_block_current((uint64_t)timer_ticks() + 10);
     }
     /* Timeout (Phase 12 inc.4, review-001): release the listener
@@ -1500,7 +1499,6 @@ static int64_t sys_tcpsrv_close(void)
     }
     for (int i = 0; i < 50; i++) {
         if (net_tcp_server_state() == NET_TCP_CLOSED) break;
-        net_tcp_server_tick();
         sched_block_current((uint64_t)timer_ticks() + 10);
     }
     net_tcp_server_reset();
@@ -1512,8 +1510,9 @@ static int64_t sys_tcpsrv_close(void)
  * the accepted server connection. Send stages through a kernel
  * buffer, waits for the one-segment tx slot, then for the ACK;
  * recv blocks until data, EOF, or a ~60 s bound (0 = EOF or
- * timeout, -1 = no connection). Both drive the server
- * retransmit tick from their wait loops. */
+ * timeout, -1 = no connection). The server retransmit tick
+ * is driven by the network RX task (Phase 20 inc.6), not by
+ * these wait loops. */
 static int64_t sys_tcpsrv_send(uint64_t data_va, uint64_t len)
 {
     if (len == 0 || len > 1024) return -1;
@@ -1525,7 +1524,6 @@ static int64_t sys_tcpsrv_send(uint64_t data_va, uint64_t len)
     for (int i = 0; i < 50; i++) {
         if (net_tcp_server_send(skbuf, (uint32_t)len) == 0) goto sent;
         if (net_tcp_server_state() == NET_TCP_CLOSED) return -1;
-        net_tcp_server_tick();
         sched_block_current((uint64_t)timer_ticks() + 10);
     }
     return -1;
@@ -1535,7 +1533,6 @@ static int64_t sys_tcpsrv_send(uint64_t data_va, uint64_t len)
             if (net_tcp_server_state() == NET_TCP_CLOSED) return -1;
             return (int64_t)len;
         }
-        net_tcp_server_tick();
         sched_block_current((uint64_t)timer_ticks() + 10);
     }
     return -1;
@@ -1560,7 +1557,6 @@ static int64_t sys_tcpsrv_recv(uint64_t out_va, uint64_t cap)
         }
         if (net_tcp_server_eof()) return 0;
         if (net_tcp_server_state() == NET_TCP_CLOSED) return 0;
-        net_tcp_server_tick();
         sched_block_current((uint64_t)timer_ticks() + 10);
     }
     return 0;
@@ -1600,7 +1596,6 @@ static int64_t sys_tcpecho(uint64_t ip_va, uint64_t port,
     for (i = 0; i < 50; i++) {
         if (net_tcp_state() == NET_TCP_ESTABLISHED) break;
         if (net_tcp_error()) { net_tcp_reset(); return -1; }
-        net_tcp_retransmit();
         sched_block_current((uint64_t)timer_ticks() + 10);
     }
     if (net_tcp_state() != NET_TCP_ESTABLISHED) {
@@ -1614,7 +1609,6 @@ static int64_t sys_tcpecho(uint64_t ip_va, uint64_t port,
     for (i = 0; i < 50; i++) {
         if (net_tcp_acked()) break;
         if (net_tcp_error()) break;
-        net_tcp_retransmit();
         sched_block_current((uint64_t)timer_ticks() + 10);
     }
     /* The reply is collected into a kernel staging
@@ -1632,7 +1626,6 @@ static int64_t sys_tcpecho(uint64_t ip_va, uint64_t port,
     net_tcp_close();
     for (i = 0; i < 20; i++) {
         if (net_tcp_state() == NET_TCP_CLOSED) break;
-        net_tcp_retransmit();
         sched_block_current((uint64_t)timer_ticks() + 5);
     }
     int err = net_tcp_error();

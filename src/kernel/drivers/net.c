@@ -2405,6 +2405,21 @@ static void tcp_input(const uint8_t *f, uint16_t len, uint16_t ip_total)
         tcp_send_seg(c, TCP_F_ACK, 0, 0);   /* ack (or dup-ack) */
 }
 
+/* Phase 20 inc.6: does any connection have timer
+ * work a retransmit driver could act on? tcp_cur
+ * points into tcp_conns[], so one table scan
+ * covers the client and the server slots. LISTEN
+ * has no timer work (its SYN_RCVD children are
+ * separate slots). */
+static int tcp_any_active(void)
+{
+    for (int i = 0; i < TCP_MAX_CONN; i++)
+        if (tcp_conns[i].state != TCP_CLOSED &&
+            tcp_conns[i].state != TCP_LISTEN)
+            return 1;
+    return 0;
+}
+
 void net_rx_task(void)
 {
     uint8_t frame[2048];
@@ -2412,15 +2427,45 @@ void net_rx_task(void)
     e1000_set_rx_task(sched_current_task());
     for (;;) {
         net_dhcp_tick();
+        /* Phase 20 inc.6: the TCP retransmit drivers
+         * (client retransmit + server tick: SYN_RCVD
+         * retransmit/expiry and accepted-connection
+         * retransmit) are driven from THIS loop, not
+         * from the bespoke syscalls' wait loops as
+         * before. Retransmission therefore keeps
+         * firing while no network syscall is in
+         * flight — the precondition for blocking
+         * socket fds, whose owner cannot drive
+         * timers from a blocked read. The cadence
+         * cannot delay a due retransmit beyond the
+         * old syscall loops' granularity: while any
+         * connection is active the fallback block
+         * below is 10 ticks, exactly the old wait
+         * slices (and frame arrivals iterate the
+         * loop sooner); the 50-tick fallback remains
+         * only for the no-connection case, where
+         * the drivers are no-ops. A connection
+         * created while this task sits in the
+         * 50-tick block is still covered: its first
+         * RTO is RTO_INIT (100 ticks), past the
+         * wake, after which the 10-tick cadence
+         * applies. No RTO/backoff/expiry constant
+         * or semantics changed — only the driver
+         * location and the block length choice. */
+        net_tcp_retransmit();
+        net_tcp_server_tick();
         int got = 0;
         while (e1000_recv(frame, &len)) {
             got = 1;
             net_input(frame, len);
         }
         if (!got)
-            /* IRQ wakes us on arrival; the 50-tick deadline is a
-             * fallback poll in case an interrupt is ever lost. */
-            sched_block_current_io((uint64_t)timer_ticks() + 50);
+            /* IRQ wakes us on arrival; the deadline is a
+             * fallback poll in case an interrupt is ever
+             * lost: 10 ticks while a connection is
+             * active (inc.6), 50 when idle as before. */
+            sched_block_current_io((uint64_t)timer_ticks() +
+                                   (tcp_any_active() ? 10 : 50));
     }
 }
 
