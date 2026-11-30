@@ -92,3 +92,21 @@ void pmm_free_page(uint64_t addr)
     if (frame < total_frames)
         bitmap_clear(frame);
 }
+
+/* Phase 20 inc.3: free frames = clear bits over
+ * [0, total_frames). A pure read of the bitmap: no
+ * allocation state changes, safe to call from any
+ * context the diagnostic syscalls run in. */
+uint32_t pmm_free_count(void)
+{
+    uint32_t n = 0;
+    for (uint32_t f = 0; f < total_frames; ++f)
+        if (!bitmap_test(f))
+            ++n;
+    return n;
+}
+
+uint32_t pmm_total_frames(void)
+{
+    return total_frames;
+}

@@ -647,6 +647,21 @@ static void cmd_dfprobe(const char *arg)
     puts_u("dfprobe: returned (this should not happen)\r\n");
 }
 
+static void cmd_pmmstat(const char *arg)
+{
+    (void)arg;
+    struct pmmstat_out o;
+    char buf[16];
+    if (sys_pmmstat(&o) != 0) { puts_u("pmmstat: failed\r\n"); return; }
+    puts_u("pmm: free ");
+    puts_u(itoa((long)o.free_pages, buf));
+    puts_u(" total ");
+    puts_u(itoa((long)o.total_pages, buf));
+    puts_u(" pages, free bytes ");
+    puts_u(itoa((long)o.free_pages * 4096L, buf));
+    puts_u("\r\n");
+}
+
 static void cmd_df(const char *arg)
 {
     (void)arg;
@@ -2625,6 +2640,7 @@ static void dispatch_command(const char *cmd, const char *arg,
     if (streq(cmd, "httpget")) { cmd_httpget(arg); return; }
     if (streq(cmd, "pfweights")) { cmd_pfweights(arg); return; }
     if (streq(cmd, "df")) { cmd_df(arg); return; }
+    if (streq(cmd, "pmmstat")) { cmd_pmmstat(arg); return; }
     if (streq(cmd, "dfprobe")) { cmd_dfprobe(arg); return; }
     if (streq(cmd, "bcprobe")) { cmd_bcprobe(arg); return; }
     if (streq(cmd, "rm")) { cmd_rm(arg); return; }

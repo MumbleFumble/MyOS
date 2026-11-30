@@ -270,6 +270,13 @@ sys_tcpsrv_recv:
     int  0x80
     ret
 
+/* long sys_pmmstat(struct pmmstat_out *out) */
+.global sys_pmmstat
+sys_pmmstat:
+    mov  rax, 55        /* SYS_PMMSTAT */
+    int  0x80
+    ret
+
 /* long sys_dfprobe(void) */
 .global sys_dfprobe
 sys_dfprobe:

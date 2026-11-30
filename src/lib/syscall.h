@@ -105,6 +105,7 @@ long sys_trywait(long pid);
 #define SYS_UDPRECV 52
 #define SYS_DNSQUERY 53
 #define SYS_DFPROBE 54
+#define SYS_PMMSTAT 55
 void *sys_sbrk(long increment);
 void  sys_clear(void);
 long  sys_getpid(void);
@@ -211,6 +212,10 @@ struct df_out {
     unsigned int cap_sectors, free_sectors, records, live_records,
                  live_sectors, dead_records, dead_sectors;
 };
+struct pmmstat_out {
+    unsigned int free_pages, total_pages;
+};
+long sys_pmmstat(struct pmmstat_out *out);
 long sys_df(struct df_out *out);
 long sys_bcache_probe(long lba);
 long sys_dup2(long oldfd, long newfd);

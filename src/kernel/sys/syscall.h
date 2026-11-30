@@ -89,6 +89,8 @@
                               * a result that does not fit cap; out is
                               * written only on success, whole)
                               * (Phase 19 inc.5) */
+#define SYS_PMMSTAT 55       /* pmmstat(out): free/total page
+                              * counts (Phase 20 inc.3) */
 #define SYS_DFPROBE 54       /* dfprobe(): deliberate double
                               * fault for the #DF/IST proof;
                               * never returns (the machine

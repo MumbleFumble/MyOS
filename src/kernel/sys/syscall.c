@@ -1597,6 +1597,28 @@ static int64_t sys_df(uint64_t out_va)
     return diskfs_df((struct diskfs_df *)out_va);
 }
 
+/* SYS_PMMSTAT (Phase 20 inc.3): PMM free/total page counts
+ * for the shell `pmmstat` command — the P2 observability
+ * the P3 leak fixes are judged against. The out struct
+ * mirrors struct pmmstat_out in src/lib/syscall.h. Filled
+ * in kernel memory and copied out whole, so the handler
+ * is EFAULT-safe from birth (the Phase 17/19 pattern). */
+struct pmmstat_out {
+    uint32_t free_pages, total_pages;
+};
+
+static int64_t sys_pmmstat(uint64_t out_va)
+{
+    if (!out_va) return -1;
+    if (!user_range_ok(out_va, sizeof(struct pmmstat_out), 1))
+        return EFAULT;
+    struct pmmstat_out o;
+    o.free_pages = pmm_free_count();
+    o.total_pages = pmm_total_frames();
+    if (copy_to_user(out_va, &o, sizeof o) != 0) return EFAULT;
+    return 0;
+}
+
 /* SYS_FUNLINK / SYS_FRENAME (Phase 11): delete and rename
  * disk files via the VFS. */
 static int64_t sys_funlink(uint64_t path_va)
@@ -1667,6 +1689,7 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t arg1, uint64_t arg2, uint64_t arg
     case SYS_TCPSRV_SEND: return sys_tcpsrv_send(arg1, arg2);
     case SYS_TCPSRV_RECV: return sys_tcpsrv_recv(arg1, arg2);
     case SYS_DF: return sys_df(arg1);
+    case SYS_PMMSTAT: return sys_pmmstat(arg1);
     case SYS_BCACHE_PROBE: return sys_bcache_probe(arg1);
     case SYS_DUP2:    return sys_dup2(arg1, arg2);
     case SYS_PIPE:    return sys_pipe(arg1);
