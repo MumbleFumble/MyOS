@@ -29,6 +29,7 @@ struct task;
 #define FILE_STATIC 0x1u   /* static shared description (console) */
 #define FILE_PIPE_R 0x2u   /* pipe read-end description */
 #define FILE_PIPE_W 0x4u   /* pipe write-end description */
+#define FILE_SOCKET 0x8u   /* UDP socket description (Phase 20 inc.7) */
 
 /* Would-block sentinel for non-blocking pipe I/O (Phase 14
  * inc.3): distinct from -1 (error) and 0 (EOF) so a caller
@@ -48,11 +49,16 @@ struct file {
     union {
         struct vfs_node *node;  /* file descriptions */
         struct pipe     *pipe;  /* pipe end descriptions */
+        int32_t          sock;  /* socket descriptions: net.c socket id */
     };
     const struct fd_ops *ops;      /* dispatch table; NULL only on a free pool entry */
     uint64_t             offset;   /* byte position, shared by all aliases */
     int32_t              refcount; /* aliases; pool entries: 0 = free */
     uint32_t             flags;    /* FILE_STATIC for the console descriptions */
+    uint32_t             nonblock; /* O_NONBLOCK state (Phase 20 inc.7):
+                                    * description-wide, shared by dup2
+                                    * aliases; set at socket creation,
+                                    * 0 for every other description */
 };
 
 /* Initialise a task's fd table: all slots free except fds

@@ -118,42 +118,78 @@ void _start(long argc, char **argv)
     expect("tcpsrv-recv-kernel", sys_tcpsrv_recv(KPTR, 16), EFAULT);
     expect("tcpsrv-recv-unmapped", sys_tcpsrv_recv(UPTR, 16), EFAULT);
 
-    /* The Phase 19 UDP syscalls, EFAULT-safe from
-     * birth: bad ip, args, nested data and nested
-     * buf pointers all refuse before any send or
-     * claim (the recv checks use port 40001; the
-     * EFAULT fires before the claim, so no binding
-     * changes either). */
+    /* SYS_UDPSEND / SYS_UDPRECV are RETIRED
+     * (Phase 20 inc.7): every call returns the
+     * ENOSYS shape (-1) unconditionally — with
+     * good arguments exactly as with bad ones,
+     * which is what makes it a retirement and not
+     * a validation change. The stubs remain so
+     * this battery can assert it. */
     struct udpsend_args good_sa;
     good_sa.dst_port = 9999;
     good_sa.src_port = 0;
     good_sa.data = "x";
     good_sa.len = 1;
-    struct udpsend_args bad_data_sa = good_sa;
-    bad_data_sa.data = KPTR;
-    struct udpsend_args bad_datau_sa = good_sa;
-    bad_datau_sa.data = UPTR;
     struct udprecv_args good_ra;
     good_ra.buf = databuf;
     good_ra.cap = 16;
-    struct udprecv_args bad_buf_ra = good_ra;
-    bad_buf_ra.buf = KPTR;
-    expect("udpsend-ip-kernel",
-           sys_udpsend((const unsigned char *)KPTR, &good_sa), EFAULT);
-    expect("udpsend-args-kernel",
-           sys_udpsend(good_ip, (struct udpsend_args *)KPTR), EFAULT);
-    expect("udpsend-args-unmapped",
-           sys_udpsend(good_ip, (struct udpsend_args *)UPTR), EFAULT);
-    expect("udpsend-data-kernel",
-           sys_udpsend(good_ip, &bad_data_sa), EFAULT);
-    expect("udpsend-data-unmapped",
-           sys_udpsend(good_ip, &bad_datau_sa), EFAULT);
-    expect("udprecv-args-kernel",
-           sys_udprecv(40001, (struct udprecv_args *)KPTR), EFAULT);
-    expect("udprecv-args-unmapped",
-           sys_udprecv(40001, (struct udprecv_args *)UPTR), EFAULT);
-    expect("udprecv-buf-kernel",
-           sys_udprecv(40001, &bad_buf_ra), EFAULT);
+    expect("udpsend-retired-good",
+           sys_udpsend(good_ip, &good_sa), -1);
+    expect("udpsend-retired-badptr",
+           sys_udpsend((const unsigned char *)KPTR, &good_sa), -1);
+    expect("udprecv-retired-good",
+           sys_udprecv(40001, &good_ra), -1);
+    expect("udprecv-retired-badptr",
+           sys_udprecv(40001, (struct udprecv_args *)KPTR), -1);
+
+    /* The UDP socket syscalls (Phase 20 inc.7),
+     * EFAULT-safe from birth: bad ip, args, nested
+     * data and nested buf pointers all refuse
+     * before any send, bind or dequeue (the
+     * netstat section below proves nothing was
+     * emitted; the bind sequence proves the
+     * refused calls bound nothing — the good bind
+     * still succeeds after them, and the port is
+     * released by close). */
+    expect("socket-bad-domain", sys_socket(99, SOCK_DGRAM, 0), -1);
+    expect("socket-bad-type", sys_socket(AF_INET, 99, 0), -1);
+    expect("socket-bad-protocol", sys_socket(AF_INET, SOCK_DGRAM, 99), -1);
+    long sfd = sys_socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    if (sfd >= 3) puts_u("netbad: ok socket-open\r\n");
+    else { puts_u("netbad: FAIL socket-open\r\n"); fails++; }
+    expect("bind-reserved", sys_bind(sfd, 7), -1);
+    expect("bind-zero", sys_bind(sfd, 0), -1);
+    expect("bind-good", sys_bind(sfd, 40010), 0);
+    expect("bind-again", sys_bind(sfd, 40011), -1);
+    long sfd2 = sys_socket(AF_INET, SOCK_DGRAM, 0);
+    expect("bind-held", sfd2 >= 3 ? sys_bind(sfd2, 40010) : -99, -1);
+    expect("bind-badfd", sys_bind(99, 40012), -1);
+    struct sendto_args ssa;
+    ssa.dst_port = 9999;
+    ssa.data = "x";
+    ssa.len = 1;
+    struct sendto_args bad_data_ssa = ssa;
+    bad_data_ssa.data = KPTR;
+    expect("sendto-ip-kernel",
+           sys_sendto(sfd, (const unsigned char *)KPTR, &ssa), EFAULT);
+    expect("sendto-args-kernel",
+           sys_sendto(sfd, good_ip, (struct sendto_args *)KPTR), EFAULT);
+    expect("sendto-data-kernel",
+           sys_sendto(sfd, good_ip, &bad_data_ssa), EFAULT);
+    expect("sendto-notsock", sys_sendto(1, good_ip, &ssa), -1);
+    struct recvfrom_args sra;
+    sra.buf = databuf;
+    sra.cap = 16;
+    struct recvfrom_args bad_buf_sra = sra;
+    bad_buf_sra.buf = KPTR;
+    expect("recvfrom-args-kernel",
+           sys_recvfrom(sfd, (struct recvfrom_args *)KPTR), EFAULT);
+    expect("recvfrom-buf-kernel",
+           sys_recvfrom(sfd, &bad_buf_sra), EFAULT);
+    expect("recvfrom-nonblock-empty", sys_recvfrom(sfd, &sra), -2);
+    expect("close-releases-port",
+           (sys_close(sfd) == 0 && sys_bind(sfd2, 40010) == 0) ? 0 : -1, 0);
+    sys_close(sfd2);
 
     /* SYS_DNSQUERY (Phase 19 inc.5), EFAULT-safe
      * from birth: bad name, args and nested out

@@ -355,6 +355,7 @@ static struct file *desc_grab_raw(void)
     }
     if (f) {
         f->node = 0; f->ops = 0; f->offset = 0; f->flags = 0;
+        f->nonblock = 0;
         f->refcount = 1;
     }
     fd_restore(fl);
@@ -365,6 +366,7 @@ static void desc_return_raw(struct file *f)
 {
     uint64_t fl = fd_cli_save();
     f->node = 0; f->ops = 0; f->offset = 0; f->flags = 0;
+    f->nonblock = 0;
     f->refcount = 0;
     fd_restore(fl);
 }
@@ -1636,80 +1638,132 @@ static int64_t sys_tcpecho(uint64_t ip_va, uint64_t port,
     return (int64_t)total;
 }
 
-/* SYS_UDPSEND / SYS_UDPRECV (Phase 19 inc.3): UDP
- * datagrams for ring 3. Both handlers are EFAULT-safe
- * from birth on the inc-002 pattern: every user range
- * is copied in or validated before any network action
- * or state change, so a refused call emits nothing
- * and claims nothing. */
-struct udpsend_args {
-    unsigned short dst_port;
-    unsigned short src_port;
-    const void *data;
-    unsigned int len;
-};
-struct udprecv_args {
-    void *buf;
-    unsigned int cap;
-    unsigned char src_ip[4];
-    unsigned short src_port;
+/* UDP socket fds (Phase 20 inc.7): SYS_SOCKET /
+ * SYS_BIND / SYS_SENDTO / SYS_RECVFROM. A socket is
+ * a FILE_SOCKET description whose net.c socket id
+ * lives in f->sock; the per-socket queue and port
+ * live in net.c's socket table. SYS_UDPSEND /
+ * SYS_UDPRECV (Phase 19 inc.3) are RETIRED: their
+ * dispatch cases return the tree's ENOSYS shape
+ * (-1, the dispatch default) by name below.
+ * All four handlers are EFAULT-safe from birth on
+ * the inc-002 pattern: every user range is copied
+ * in or validated BEFORE any network action or
+ * state change, so a refused call emits nothing
+ * and binds nothing; payload data moves through
+ * the caller's per-task staging buffer (inc.5)
+ * per attempt, so the recvfrom retry loop never
+ * holds a user pointer across a yield. */
+static int64_t sock_desc_close(struct file *f)
+{
+    net_sock_close(f->sock);
+    return 0;
+}
+static const struct fd_ops socket_ops = {
+    .read = 0, .write = 0, .close = sock_desc_close
 };
 
-static int64_t sys_udpsend(uint64_t ip_va, uint64_t args_va)
+static int64_t sys_socket(uint64_t domain, uint64_t type,
+                          uint64_t protocol)
 {
+    if (domain != AF_INET) return -1;
+    if (protocol != 0) return -1;
+    if (type & ~(uint64_t)(SOCK_DGRAM | SOCK_NONBLOCK)) return -1;
+    if ((type & SOCK_DGRAM) == 0) return -1;
+    struct task *t = sched_current_task();
+    int slot = -1;
+    for (int fd = 3; fd < MAX_FDS; fd++)
+        if (!t->fds[fd]) { slot = fd; break; }
+    if (slot < 0) return -1;
+    int id = net_sock_alloc();
+    if (id < 0) return -1;
+    struct file *f = desc_grab_raw();
+    if (!f) { net_sock_close(id); return -1; }
+    f->sock = id;
+    f->ops = &socket_ops;
+    f->flags = FILE_SOCKET;
+    f->nonblock = (type & SOCK_NONBLOCK) ? 1 : 0;
+    t->fds[slot] = f;
+    return slot;
+}
+
+static int64_t sys_bind(uint64_t fd, uint64_t port)
+{
+    struct file *f = fd_get(fd);
+    if (!f || !(f->flags & FILE_SOCKET)) return -1;
+    if (port == 0 || port > 65535) return -1;
+    return net_sock_bind(f->sock, (uint16_t)port);
+}
+
+/* sendto never blocks in this step: the transmit
+ * path (route, ARP, one frame out) either completes
+ * or fails immediately, exactly as SYS_UDPSEND did;
+ * there is no send queue to wait on. */
+static int64_t sys_sendto(uint64_t fd, uint64_t ip_va, uint64_t args_va)
+{
+    struct file *f = fd_get(fd);
+    if (!f || !(f->flags & FILE_SOCKET)) return -1;
     uint8_t ip[4];
     if (copy_from_user(ip, ip_va, 4)) return EFAULT;
-    struct udpsend_args a;
+    struct sendto_args a;
     if (copy_from_user(&a, args_va, sizeof(a))) return EFAULT;
     if (!a.data || a.len == 0 || a.len > 1024 || a.dst_port == 0)
         return -1;
-    static uint8_t kbuf[1024];
-    if (copy_from_user(kbuf, (uint64_t)a.data, a.len))
+    struct task *t = sched_current_task();
+    if (copy_from_user(t->stage, (uint64_t)a.data, a.len))
         return EFAULT;
-    if (a.src_port != 0 && net_udp_port_reserved(a.src_port))
-        return -1;
     uint8_t hop[4];
     net_route_ip(ip, hop);
     uint8_t mac[6];
     if (!resolve_mac(hop, mac)) return -1;
-    uint16_t sport = a.src_port;
-    if (net_udp_send(ip, mac, &sport, a.dst_port, kbuf,
-                     (uint16_t)a.len) != 0)
+    if (net_sock_send(f->sock, ip, mac, a.dst_port, t->stage,
+                      (uint16_t)a.len) != 0)
         return -1;
-    return sport;
+    return (int64_t)a.len;
 }
 
-/* Claims the port (the claim persists after the call;
- * claiming a different port discards the old queue),
- * then blocks in 10-tick slices for up to ~30 s for
- * one queued datagram. Reserved ports (7 echo, 68
- * DHCP, the DNS client port) and port 0 are refused
- * with -1 by net_udp_claim. */
-static int64_t sys_udprecv(uint64_t port, uint64_t args_va)
+/* Blocking at the syscall layer (round-3 rule): the
+ * loop dequeues through the staging buffer, and on
+ * an empty queue either returns E_WOULDBLOCK at
+ * once (a SOCK_NONBLOCK description) or blocks in
+ * 10-tick slices and retries. The inc-006 RX loop
+ * drives timers and input independently, so the
+ * wait needs no wake channel of its own: the slice
+ * bounds the retry granularity at 10 ticks.
+ * Interruption is task death + fd teardown only
+ * (the adopted EINTR reduction): a killed task
+ * never returns from the block, and teardown
+ * releases the socket via the description close. */
+static int64_t sys_recvfrom(uint64_t fd, uint64_t args_va)
 {
-    struct udprecv_args a;
+    struct file *f = fd_get(fd);
+    if (!f || !(f->flags & FILE_SOCKET)) return -1;
+    struct recvfrom_args a;
     if (copy_from_user(&a, args_va, sizeof(a))) return EFAULT;
-    if (!a.buf || a.cap == 0 || a.cap > 1024) return -1;
+    if (!a.buf || a.cap == 0 || a.cap > 8192) return -1;
+    /* The out range is validated BEFORE any dequeue:
+     * a refused call consumes nothing. */
     if (!user_range_ok((uint64_t)a.buf, a.cap, 1)) return EFAULT;
-    if (net_udp_claim((uint16_t)port) != 0) return -1;
-    static uint8_t kbuf[1024];
+    struct task *t = sched_current_task();
     uint8_t src_ip[4];
     uint16_t src_port = 0;
-    for (int i = 0; i < 300; i++) {
-        int n = net_udp_recv_poll(kbuf, a.cap, src_ip, &src_port);
+    for (;;) {
+        int n = net_sock_recv(f->sock, t->stage, a.cap,
+                              src_ip, &src_port);
         if (n > 0) {
-            if (copy_to_user((uint64_t)a.buf, kbuf, (uint64_t)n))
+            if (copy_to_user((uint64_t)a.buf, t->stage, (uint64_t)n))
                 return EFAULT;
-            struct udprecv_args out = a;
+            struct recvfrom_args out = a;
             for (int k = 0; k < 4; k++) out.src_ip[k] = src_ip[k];
             out.src_port = src_port;
             if (copy_to_user(args_va, &out, sizeof(out)))
                 return EFAULT;
             return n;
         }
+        if (n < 0) return -1;
+        if (f->nonblock) return E_WOULDBLOCK;
         sched_block_current((uint64_t)timer_ticks() + 10);
     }
-    return -1;
 }
 
 /* SYS_BCACHE_SYNC: flush all dirty cache entries to disk. */
@@ -1942,8 +1996,16 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t arg1, uint64_t arg2, uint64_t arg
     case SYS_TRYWAIT: return sys_trywait(arg1);
     case SYS_DNSQUERY: return sys_dnsquery(arg1, arg2, arg3);
     case SYS_DFPROBE: return sys_dfprobe();
-    case SYS_UDPSEND: return sys_udpsend(arg1, arg2);
-    case SYS_UDPRECV: return sys_udprecv(arg1, arg2);
+    /* Phase 20 inc.7: SYS_UDPSEND / SYS_UDPRECV are
+     * retired to ENOSYS (the tree's shape is -1, the
+     * dispatch default); their callers ported to
+     * socket fds in the same step. */
+    case SYS_UDPSEND: return -1;
+    case SYS_UDPRECV: return -1;
+    case SYS_SOCKET:  return sys_socket(arg1, arg2, arg3);
+    case SYS_BIND:    return sys_bind(arg1, arg2);
+    case SYS_SENDTO:  return sys_sendto(arg1, arg2, arg3);
+    case SYS_RECVFROM: return sys_recvfrom(arg1, arg2);
     case SYS_CLOSE:   return sys_close(arg1);
     case SYS_READDIR: return sys_readdir(arg1, arg2);
     case SYS_TIME:    return sys_time(arg1);

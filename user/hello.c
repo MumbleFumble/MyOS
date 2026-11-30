@@ -793,8 +793,10 @@ static void cmd_tcpecho(const char *arg)
     puts_u(out); puts_u("\r\n");
 }
 /* udpecho <ip> <port> <text>: one UDP round trip
- * (Phase 19 inc.3). Sends from an ephemeral port,
- * then claims that port and waits for the reply. */
+ * (Phase 19 inc.3; Phase 20 inc.7: ported to a
+ * socket fd). Sends on an unbound socket (the
+ * kernel implicitly binds an ephemeral port),
+ * then waits for the reply on the same socket. */
 static void cmd_udpecho(const char *arg)
 {
     char ipbuf[24];
@@ -817,18 +819,23 @@ static void cmd_udpecho(const char *arg)
     unsigned int tlen = 0;
     while (p[tlen]) tlen++;
     if (tlen == 0 || tlen > 1024) { puts_u("usage: udpecho <ip> <port> <text>\r\n"); return; }
-    struct udpsend_args sa;
+    long fd = sys_socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) { puts_u("udpecho: socket failed\r\n"); return; }
+    struct sendto_args sa;
     sa.dst_port = (unsigned short)port;
-    sa.src_port = 0;
     sa.data = p;
     sa.len = tlen;
-    long sport = sys_udpsend(ip, &sa);
-    if (sport < 0) { puts_u("udpecho: send failed\r\n"); return; }
+    if (sys_sendto(fd, ip, &sa) < 0) {
+        puts_u("udpecho: send failed\r\n");
+        sys_close(fd);
+        return;
+    }
     static char out[1025];
-    struct udprecv_args ra;
+    struct recvfrom_args ra;
     ra.buf = out;
     ra.cap = 1024;
-    long n = sys_udprecv((unsigned short)sport, &ra);
+    long n = sys_recvfrom(fd, &ra);
+    sys_close(fd);
     if (n < 0) { puts_u("udpecho: no reply\r\n"); return; }
     out[n] = 0;
     puts_u(out);

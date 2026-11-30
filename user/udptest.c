@@ -1,13 +1,19 @@
 /* udptest — ring-3 UDP service probe (Phase 19
- * inc.3). Talks to scripts/udp_ring3_peer.py at
- * 192.168.77.1:9999 and checks, in order:
- *  - claims on the kernel-reserved ports (0, 7
+ * inc.3; Phase 20 inc.7: ported to socket fds —
+ * SYS_UDPSEND/SYS_UDPRECV are retired). Talks to
+ * scripts/udp_ring3_peer.py at 192.168.77.1:9999
+ * and checks, in order:
+ *  - binds on the kernel-reserved ports (0, 7
  *    echo, 68 DHCP, 53317 DNS) are refused with -1;
- *  - a send/recv round trip is byte-exact and the
- *    reply's source ip/port are reported;
- *  - the 4-slot receive queue drops the NEWEST
- *    datagrams on overflow: after a flood of 8,
- *    the first four are received in order;
+ *  - a send/recv round trip on one socket fd is
+ *    byte-exact and the reply's source ip/port are
+ *    reported (the send implicitly binds an
+ *    ephemeral port; the reply arriving on the
+ *    same socket is the evidence);
+ *  - the per-socket 4-slot receive queue drops
+ *    the NEWEST datagrams on overflow: after a
+ *    flood of 8, the first four are received in
+ *    order;
  *  - the queue still works after the overflow;
  *  - a datagram larger than the receive cap is
  *    truncated to the cap, byte-exact.
@@ -16,18 +22,6 @@
 
 static long slen(const char *s) { long n = 0; while (s[n]) n++; return n; }
 static void puts_u(const char *s) { sys_write(1, s, slen(s)); }
-static void putnum(long v)
-{
-    char tmp[24], out[24];
-    int i = 0, j = 0;
-    if (v == 0) { puts_u("0"); return; }
-    if (v < 0) { puts_u("-"); v = -v; }
-    while (v) { tmp[i++] = (char)('0' + (v % 10)); v /= 10; }
-    while (i) out[j++] = tmp[--i];
-    out[j] = 0;
-    puts_u(out);
-}
-
 static int fails;
 static void expect(const char *name, int ok)
 {
@@ -39,27 +33,36 @@ static const unsigned char PEER[4] = {192, 168, 77, 1};
 #define PEER_PORT 9999
 
 static char rxbuf[1025];
-static struct udprecv_args ra;
+static struct recvfrom_args ra;
+static long sock_fd = -1;
 
-static long send_str(unsigned short sport, const char *s)
+static long send_str(const char *s)
 {
-    struct udpsend_args sa;
+    struct sendto_args sa;
     sa.dst_port = PEER_PORT;
-    sa.src_port = sport;
     sa.data = s;
     sa.len = (unsigned int)slen(s);
-    return sys_udpsend(PEER, &sa);
+    return sys_sendto(sock_fd, PEER, &sa);
 }
 
-static long recv_one(unsigned short port, unsigned int cap)
+static long recv_one(unsigned int cap)
 {
     ra.buf = rxbuf;
     ra.cap = cap;
     ra.src_ip[0] = ra.src_ip[1] = ra.src_ip[2] = ra.src_ip[3] = 0;
     ra.src_port = 0;
-    long n = sys_udprecv(port, &ra);
+    long n = sys_recvfrom(sock_fd, &ra);
     if (n >= 0) rxbuf[n] = 0;
     return n;
+}
+
+static int bind_refused(unsigned short port)
+{
+    long fd = sys_socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return 0;
+    long r = sys_bind(fd, port);
+    sys_close(fd);
+    return r == -1;
 }
 
 static int rx_is(const char *s, long n)
@@ -73,18 +76,19 @@ void _start(long argc, char **argv)
 {
     (void)argc; (void)argv;
 
-    /* Reserved claims refused (each returns at
-     * once; a successful claim would block). */
-    expect("claim-port0", recv_one(0, 16) == -1);
-    expect("claim-echo7", recv_one(7, 16) == -1);
-    expect("claim-dhcp68", recv_one(68, 16) == -1);
-    expect("claim-dns53317", recv_one(53317, 16) == -1);
+    /* Reserved binds refused. */
+    expect("claim-port0", bind_refused(0));
+    expect("claim-echo7", bind_refused(7));
+    expect("claim-dhcp68", bind_refused(68));
+    expect("claim-dns53317", bind_refused(53317));
 
-    /* Round trip: ephemeral source, byte-exact
-     * reply, source reported. */
-    long sport = send_str(0, "udp-hello-19");
-    expect("send-ephemeral", sport >= 49152 && sport < 61000);
-    long n = recv_one((unsigned short)sport, 1024);
+    /* Round trip: the send implicitly binds an
+     * ephemeral port; byte-exact reply on the same
+     * socket, source reported. */
+    sock_fd = sys_socket(AF_INET, SOCK_DGRAM, 0);
+    expect("send-ephemeral", sock_fd >= 0
+           && send_str("udp-hello-19") == 12);
+    long n = recv_one(1024);
     expect("roundtrip-bytes", rx_is("udp-reply-19", n));
     expect("roundtrip-src",
            ra.src_ip[0] == 192 && ra.src_ip[1] == 168
@@ -95,33 +99,31 @@ void _start(long argc, char **argv)
      * waits before receiving, so the 4-slot queue
      * fills with f0..f3 and f4..f7 are dropped
      * (drop-newest). */
-    expect("flood-send", send_str((unsigned short)sport, "flood") == sport);
+    expect("flood-send", send_str("flood") == 5);
     for (volatile unsigned long i = 0; i < 60000000UL; i++) { }
     const char *want[4] = { "f0", "f1", "f2", "f3" };
     int order_ok = 1;
     for (int k = 0; k < 4; k++) {
-        n = recv_one((unsigned short)sport, 1024);
+        n = recv_one(1024);
         if (!rx_is(want[k], n)) order_ok = 0;
     }
     expect("overflow-drop-newest", order_ok);
 
     /* The queue still works after the overflow. */
-    expect("next-send", send_str((unsigned short)sport, "next") == sport);
-    n = recv_one((unsigned short)sport, 1024);
+    expect("next-send", send_str("next") == 4);
+    n = recv_one(1024);
     expect("after-overflow", rx_is("after", n));
 
     /* Truncation: a 200-byte datagram received
      * with cap 64 returns the first 64 bytes. */
-    expect("big-send", send_str((unsigned short)sport, "big") == sport);
-    n = recv_one((unsigned short)sport, 64);
+    expect("big-send", send_str("big") == 3);
+    n = recv_one(64);
     int trunc_ok = (n == 64);
     for (long i = 0; trunc_ok && i < 64; i++)
         if (rxbuf[i] != (char)('A' + (i % 26))) trunc_ok = 0;
     expect("truncate-at-cap", trunc_ok);
 
-    puts_u("udptest: sport ");
-    putnum(sport);
-    puts_u("\r\n");
+    sys_close(sock_fd);
     puts_u("udptest: done\r\n");
     sys_exit(fails ? 1 : 0);
 }

@@ -360,6 +360,34 @@ sys_udprecv:
     int  0x80
     ret
 
+/* long sys_socket(long domain, long type, long protocol) */
+.global sys_socket
+sys_socket:
+    mov  rax, 56        /* SYS_SOCKET */
+    int  0x80
+    ret
+
+/* long sys_bind(long fd, long port) */
+.global sys_bind
+sys_bind:
+    mov  rax, 57        /* SYS_BIND */
+    int  0x80
+    ret
+
+/* long sys_sendto(long fd, const unsigned char *ip, struct sendto_args *args) */
+.global sys_sendto
+sys_sendto:
+    mov  rax, 58        /* SYS_SENDTO */
+    int  0x80
+    ret
+
+/* long sys_recvfrom(long fd, struct recvfrom_args *args) */
+.global sys_recvfrom
+sys_recvfrom:
+    mov  rax, 59        /* SYS_RECVFROM */
+    int  0x80
+    ret
+
 /* long sys_dnsquery(const char *name, const unsigned char *server,
  *                   struct dnsquery_args *args) */
 .global sys_dnsquery

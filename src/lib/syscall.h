@@ -106,6 +106,17 @@ long sys_trywait(long pid);
 #define SYS_DNSQUERY 53
 #define SYS_DFPROBE 54
 #define SYS_PMMSTAT 55
+#define SYS_SOCKET 56
+#define SYS_BIND 57
+#define SYS_SENDTO 58
+#define SYS_RECVFROM 59
+
+/* Socket constants (Phase 20 inc.7), mirrored in
+ * the kernel header. SOCK_NONBLOCK sets O_NONBLOCK
+ * on the description at creation. */
+#define AF_INET      2
+#define SOCK_DGRAM   2
+#define SOCK_NONBLOCK 0x800
 void *sys_sbrk(long increment);
 void  sys_clear(void);
 long  sys_getpid(void);
@@ -202,6 +213,34 @@ struct udprecv_args {
 };
 long sys_udpsend(const unsigned char *ip, struct udpsend_args *args);
 long sys_udprecv(unsigned short port, struct udprecv_args *args);
+/* Phase 20 inc.7: UDP socket fds. SYS_UDPSEND /
+ * SYS_UDPRECV above are RETIRED (the kernel returns
+ * the ENOSYS-shaped -1); the stubs remain so the
+ * netbad battery can assert the retirement.
+ * sendto returns the bytes sent or -1 (EFAULT -3 on
+ * a bad pointer, before anything is sent); the
+ * socket's source port is its bound port, or an
+ * ephemeral one implicitly bound on first send.
+ * recvfrom returns the bytes received, fills
+ * src_ip/src_port, blocks while the queue is empty
+ * unless the socket was created with SOCK_NONBLOCK
+ * (then -2 E_WOULDBLOCK); EFAULT on a bad pointer
+ * before anything is dequeued. */
+struct sendto_args {
+    unsigned short dst_port;
+    const void *data;
+    unsigned int len;
+};
+struct recvfrom_args {
+    void *buf;
+    unsigned int cap;
+    unsigned char src_ip[4];
+    unsigned short src_port;
+};
+long sys_socket(long domain, long type, long protocol);
+long sys_bind(long fd, long port);
+long sys_sendto(long fd, const unsigned char *ip, struct sendto_args *args);
+long sys_recvfrom(long fd, struct recvfrom_args *args);
 struct pfweights_out {
     int w[13];
     unsigned int pos;

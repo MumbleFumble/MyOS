@@ -43,18 +43,32 @@ void net_route_ip(const uint8_t ip[4], uint8_t next_hop[4]);
  * ephemeral port, written back on success. Ports 7
  * (echo), 68 (DHCP) and DNS_CLIENT_PORT are reserved
  * to kernel-internal consumers: net_udp_port_reserved
- * names them, sends from them and claims on them are
- * refused. net_udp_claim claims a local port for the
- * ring-3 receive queue (a new port discards the old
- * queue); net_udp_recv_poll dequeues one datagram,
- * truncated to cap, 0 when the queue is empty. */
+ * names them, sends from them and binds on them are
+ * refused.
+ * UDP sockets (Phase 20 inc.7): a fixed table of
+ * per-socket state behind FILE_SOCKET descriptions.
+ * net_sock_alloc takes a free slot (-1 when full);
+ * net_sock_bind claims its port (0, a reserved port,
+ * an already-bound socket, or a port another live
+ * socket holds all fail with -1); net_sock_send
+ * transmits from the socket's port, implicitly
+ * binding an ephemeral one on first send;
+ * net_sock_recv dequeues one datagram from the
+ * socket's own queue, truncated to cap, 0 when
+ * empty, -1 on a bad id; net_sock_close releases
+ * the port and discards the queue. */
 int net_udp_port_reserved(uint16_t port);
 int net_udp_send(const uint8_t dst_ip[4], const uint8_t dst_mac[6],
                  uint16_t *src_port_io, uint16_t dst_port,
                  const uint8_t *data, uint16_t len);
-int net_udp_claim(uint16_t port);
-int net_udp_recv_poll(uint8_t *out, uint32_t cap,
-                      uint8_t src_ip[4], uint16_t *src_port);
+int net_sock_alloc(void);
+int net_sock_bind(int id, uint16_t port);
+int net_sock_send(int id, const uint8_t dst_ip[4],
+                  const uint8_t dst_mac[6], uint16_t dst_port,
+                  const uint8_t *data, uint16_t len);
+int net_sock_recv(int id, uint8_t *out, uint32_t cap,
+                  uint8_t src_ip[4], uint16_t *src_port);
+void net_sock_close(int id);
 
 /* DNS resolver (Phase 9 inc.1), driven by SYS_NSLOOKUP. */
 /* net_dns_poll outcomes (Phase 19 inc.4): 1 done,

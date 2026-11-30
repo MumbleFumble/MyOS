@@ -91,6 +91,37 @@
                               * (Phase 19 inc.5) */
 #define SYS_PMMSTAT 55       /* pmmstat(out): free/total page
                               * counts (Phase 20 inc.3) */
+#define SYS_SOCKET 56        /* socket(domain, type, protocol) -> fd
+                              * or -1 (Phase 20 inc.7: UDP only) */
+#define SYS_BIND 57          /* bind(fd, port) -> 0 or -1
+                              * (Phase 20 inc.7) */
+#define SYS_SENDTO 58        /* sendto(fd, ip, args) -> bytes sent
+                              * or -1, EFAULT on a bad pointer
+                              * (Phase 20 inc.7) */
+#define SYS_RECVFROM 59      /* recvfrom(fd, args) -> bytes received,
+                              * -2 E_WOULDBLOCK on a non-blocking
+                              * socket's empty queue, EFAULT on a
+                              * bad pointer (Phase 20 inc.7) */
+
+/* Socket constants (Phase 20 inc.7), mirrored in
+ * src/lib/syscall.h. SOCK_NONBLOCK is a bit in the
+ * type argument: it sets O_NONBLOCK on the open
+ * file description at creation. */
+#define AF_INET      2
+#define SOCK_DGRAM   2
+#define SOCK_NONBLOCK 0x800
+
+struct sendto_args {
+    unsigned short dst_port;
+    const void *data;
+    unsigned int len;
+};
+struct recvfrom_args {
+    void *buf;
+    unsigned int cap;
+    unsigned char src_ip[4];
+    unsigned short src_port;
+};
 #define SYS_DFPROBE 54       /* dfprobe(): deliberate double
                               * fault for the #DF/IST proof;
                               * never returns (the machine
