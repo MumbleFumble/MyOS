@@ -175,6 +175,76 @@ void _start(long argc, char **argv)
     expect("dnsquery-out-kernel",
            sys_dnsquery("example.com", good_ip, &bad_out_qa), EFAULT);
 
+    /* The five diagnostic handlers converted in
+     * Phase 20 inc.5 (telemetry/pf drains,
+     * pfweights, dma_stat, wstat): unmapped,
+     * kernel and NULL pointers all return -3,
+     * good calls still work, and the state
+     * readouts prove the refused calls touched
+     * nothing — the weights are byte-identical
+     * across the bad calls, and a dma_stat call
+     * with one bad pointer among three writes
+     * NOTHING to the two good ones (sentinels). */
+    static switch_record_t srec[4];
+    static pf_record_t prec[4];
+    expect("telemetry-drain-unmapped",
+           sys_telemetry_drain((switch_record_t *)UPTR, 4), -3);
+    expect("telemetry-drain-kernel",
+           sys_telemetry_drain((switch_record_t *)KPTR, 4), -3);
+    expect("telemetry-drain-null",
+           sys_telemetry_drain(0, 4), -3);
+    if (sys_telemetry_drain(srec, 4) >= 0)
+        puts_u("netbad: ok telemetry-drain-good\r\n");
+    else { puts_u("netbad: FAIL telemetry-drain-good\r\n"); fails++; }
+    expect("pf-drain-unmapped",
+           sys_pf_drain((pf_record_t *)UPTR, 4), -3);
+    expect("pf-drain-kernel",
+           sys_pf_drain((pf_record_t *)KPTR, 4), -3);
+    expect("pf-drain-null",
+           sys_pf_drain(0, 4), -3);
+    if (sys_pf_drain(prec, 4) >= 0)
+        puts_u("netbad: ok pf-drain-good\r\n");
+    else { puts_u("netbad: FAIL pf-drain-good\r\n"); fails++; }
+
+    struct pfweights_out w0, w1;
+    expect("pfweights-good0", sys_pfweights(0, &w0), 0);
+    expect("pfweights-unmapped",
+           sys_pfweights(0, (struct pfweights_out *)UPTR), -3);
+    expect("pfweights-kernel",
+           sys_pfweights(0, (struct pfweights_out *)KPTR), -3);
+    expect("pfweights-null", sys_pfweights(0, 0), -3);
+    expect("pfweights-good1", sys_pfweights(0, &w1), 0);
+    {
+        int same = 1;
+        for (int i = 0; i < 13; i++)
+            if (w0.w[i] != w1.w[i]) same = 0;
+        if (w0.pos != w1.pos || w0.neg != w1.neg) same = 0;
+        if (same) puts_u("netbad: ok pfweights-quiet\r\n");
+        else { puts_u("netbad: FAIL pfweights-quiet\r\n"); fails++; }
+    }
+
+    unsigned long sa = 0xA5A5A5A5UL, sb = 0x5A5A5A5AUL,
+                  sc = 0xC3C3C3C3UL;
+    expect("dmastat-mixed-bad",
+           sys_dma_stat(&sa, (unsigned long *)UPTR, &sc), -3);
+    if (sa == 0xA5A5A5A5UL && sc == 0xC3C3C3C3UL)
+        puts_u("netbad: ok dmastat-writes-nothing\r\n");
+    else { puts_u("netbad: FAIL dmastat-writes-nothing\r\n"); fails++; }
+    expect("dmastat-kernel",
+           sys_dma_stat((unsigned long *)KPTR, &sb, &sc), -3);
+    expect("dmastat-null", sys_dma_stat(0, &sb, &sc), -3);
+    expect("dmastat-good", sys_dma_stat(&sa, &sb, &sc), 0);
+    sa = 0xA5A5A5A5UL; sc = 0xC3C3C3C3UL;
+    expect("wstat-mixed-bad",
+           sys_wstat(&sa, (unsigned long *)UPTR, &sc), -3);
+    if (sa == 0xA5A5A5A5UL && sc == 0xC3C3C3C3UL)
+        puts_u("netbad: ok wstat-writes-nothing\r\n");
+    else { puts_u("netbad: FAIL wstat-writes-nothing\r\n"); fails++; }
+    expect("wstat-kernel",
+           sys_wstat((unsigned long *)KPTR, &sb, &sc), -3);
+    expect("wstat-null", sys_wstat(0, &sb, &sc), -3);
+    expect("wstat-good", sys_wstat(&sa, &sb, &sc), 0);
+
     /* No refused call emitted a packet: every
      * transmit counter is unchanged. */
     if (sys_netstat(&after) != 0) {

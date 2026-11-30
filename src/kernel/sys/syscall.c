@@ -424,6 +424,83 @@ static int64_t sys_pipe(uint64_t fds_va)
 }
 
 /* SYS_WRITE: write(fd, buf, count) */
+/* -----------------------------------------------------------------------
+ * Syscall staging (Phase 20 inc.5 — the inc-001 audit's
+ * adopted socket decision, landed as mechanism).
+ *
+ * stage_read / stage_write move fd data through the
+ * CALLING task's own kernel bounce buffer
+ * (task->stage) in chunks of at most sizeof(stage):
+ * an fd op only ever sees a kernel pointer, never the
+ * raw user pointer the old code passed straight
+ * through (the audit's validate-then-use gap). The
+ * full user range is still validated by sys_read /
+ * sys_write BEFORE the first chunk, so a bad range
+ * fails with EFAULT before any byte moves.
+ *
+ * Why per-task: the buffer is held across the op
+ * call, and ops may block (console_read waits for a
+ * key; file ops wait on ATA IRQ completion). A single
+ * shared buffer would be corrupted by a second task
+ * staging while the first is blocked; a per-task
+ * buffer cannot be touched by anyone else, so
+ * blocking is safe. This is the seam the Phase 20
+ * socket ops use per attempt: they stage through the
+ * same buffer and functions, so the syscall-layer
+ * retry loop never revalidates and never holds a
+ * user pointer across a yield.
+ *
+ * Composition rules (chosen to be byte-identical to
+ * the old single call for every backend in the
+ * tree): chunks stop at the first short transfer;
+ * an error after a partial transfer returns the
+ * partial count; an error on the first chunk
+ * returns the error. A zero count makes one
+ * zero-length op call on the stage buffer, exactly
+ * the backend-visible behaviour of the old code.
+ * ----------------------------------------------------------------------- */
+static int64_t stage_read(struct file *f, uint64_t buf_va, uint64_t count)
+{
+    struct task *t = sched_current_task();
+    if (count == 0)
+        return f->ops->read(f, t->stage, 0);
+    int64_t total = 0;
+    while (total < (int64_t)count) {
+        uint64_t chunk = count - (uint64_t)total;
+        if (chunk > sizeof t->stage) chunk = sizeof t->stage;
+        int64_t n = f->ops->read(f, t->stage, chunk);
+        if (n < 0) return total > 0 ? total : n;
+        if (n == 0) break;
+        if (copy_to_user(buf_va + (uint64_t)total, t->stage,
+                         (uint64_t)n) != 0)
+            return total > 0 ? total : EFAULT;
+        total += n;
+        if (n < (int64_t)chunk) break;
+    }
+    return total;
+}
+
+static int64_t stage_write(struct file *f, uint64_t buf_va, uint64_t count)
+{
+    struct task *t = sched_current_task();
+    if (count == 0)
+        return f->ops->write(f, t->stage, 0);
+    int64_t total = 0;
+    while (total < (int64_t)count) {
+        uint64_t chunk = count - (uint64_t)total;
+        if (chunk > sizeof t->stage) chunk = sizeof t->stage;
+        if (copy_from_user(t->stage, buf_va + (uint64_t)total,
+                           chunk) != 0)
+            return total > 0 ? total : EFAULT;
+        int64_t n = f->ops->write(f, t->stage, chunk);
+        if (n < 0) return total > 0 ? total : n;
+        if (n == 0) break;
+        total += n;
+        if (n < (int64_t)chunk) break;
+    }
+    return total;
+}
+
 static int64_t sys_write(uint64_t fd, uint64_t buf, uint64_t count)
 {
     /* Phase 17 inc.3: the whole buffer range must be
@@ -431,7 +508,7 @@ static int64_t sys_write(uint64_t fd, uint64_t buf, uint64_t count)
     if (!user_range_ok(buf, count, 0)) return EFAULT;
     struct file *f = fd_get(fd);
     if (!f || !f->ops->write) return -1;
-    return f->ops->write(f, (const uint8_t *)buf, count);
+    return stage_write(f, buf, count);
 }
 
 /* SYS_READ: read(fd, buf, count) */
@@ -444,7 +521,7 @@ static int64_t sys_read(uint64_t fd, uint64_t buf, uint64_t count)
     if (!user_range_ok(buf, count, 1)) return EFAULT;
     struct file *f = fd_get(fd);
     if (!f || !f->ops->read) return -1;
-    return f->ops->read(f, (uint8_t *)buf, count);
+    return stage_read(f, buf, count);
 }
 
 /* SYS_EXIT: exit(status) */
@@ -997,10 +1074,33 @@ static int64_t sys_setpolicy(uint64_t index)
  * Returns the number of records written, or -1 on bad args. */
 static int64_t sys_telemetry_drain(uint64_t buf_va, uint64_t max_records)
 {
-    if (!buf_va || max_records == 0 || max_records > 1024)
+    if (max_records == 0 || max_records > 1024)
         return -1;
-    struct switch_record *buf = (struct switch_record *)buf_va;
-    return (int64_t)sched_trace_drain(buf, (int)max_records);
+    /* Phase 20 inc.5: validate the full extent BEFORE
+     * the drain touches the ring (a drain clears what
+     * it copies — a refused call must clear nothing),
+     * then stage through the caller's bounce buffer in
+     * chunks of 3 records (3 x 1304 <= 4096). NULL and
+     * bad ranges return EFAULT, the standing
+     * convention. */
+    if (!user_range_ok(buf_va,
+                       max_records * sizeof(struct switch_record), 1))
+        return EFAULT;
+    struct task *t = sched_current_task();
+    int64_t total = 0;
+    while (total < (int64_t)max_records) {
+        int64_t want = (int64_t)max_records - total;
+        int chunk = want > 3 ? 3 : (int)want;
+        int n = sched_trace_drain((struct switch_record *)t->stage, chunk);
+        if (n <= 0) break;
+        if (copy_to_user(buf_va + (uint64_t)total * sizeof(struct switch_record),
+                         t->stage,
+                         (uint64_t)n * sizeof(struct switch_record)) != 0)
+            return EFAULT;
+        total += n;
+        if (n < chunk) break;
+    }
+    return total;
 }
 
 /* SYS_PF_DRAIN: pf_drain(buf_va, max_records)
@@ -1009,10 +1109,31 @@ static int64_t sys_telemetry_drain(uint64_t buf_va, uint64_t max_records)
  * Returns the number of records written, or -1 on bad args. */
 static int64_t sys_pf_drain(uint64_t buf_va, uint64_t max_records)
 {
-    if (!buf_va || max_records == 0 || max_records > 1024)
+    if (max_records == 0 || max_records > 1024)
         return -1;
-    struct pf_record *buf = (struct pf_record *)buf_va;
-    return (int64_t)pf_trace_drain(buf, (int)max_records);
+    /* Phase 20 inc.5: same conversion as
+     * sys_telemetry_drain — full-extent validation
+     * before the ring is touched, staged out through
+     * the caller's bounce buffer (128 records of 32
+     * bytes per chunk). */
+    if (!user_range_ok(buf_va,
+                       max_records * sizeof(struct pf_record), 1))
+        return EFAULT;
+    struct task *t = sched_current_task();
+    int64_t total = 0;
+    while (total < (int64_t)max_records) {
+        int64_t want = (int64_t)max_records - total;
+        int chunk = want > 128 ? 128 : (int)want;
+        int n = pf_trace_drain((struct pf_record *)t->stage, chunk);
+        if (n <= 0) break;
+        if (copy_to_user(buf_va + (uint64_t)total * sizeof(struct pf_record),
+                         t->stage,
+                         (uint64_t)n * sizeof(struct pf_record)) != 0)
+            return EFAULT;
+        total += n;
+        if (n < chunk) break;
+    }
+    return total;
 }
 
 /* SYS_PF_SETPOLICY: pf_setpolicy(index) -> 0 or -1.
@@ -1608,13 +1729,21 @@ static int64_t sys_bcache_sync(void)
  * Writes ATA DMA/PIO transfer counters to userspace. Returns 0 or -1. */
 static int64_t sys_dma_stat(uint64_t dma_va, uint64_t err_va, uint64_t pio_va)
 {
-    if (!dma_va || !err_va || !pio_va)
-        return -1;
+    /* Phase 20 inc.5: all three out-pointers validated
+     * BEFORE any of them is written (a refused call
+     * writes nothing — the battery proves it with
+     * sentinels), values staged in locals and copied
+     * out. NULL/bad -> EFAULT, the standing
+     * convention. */
+    if (!user_range_ok(dma_va, sizeof(uint64_t), 1) ||
+        !user_range_ok(err_va, sizeof(uint64_t), 1) ||
+        !user_range_ok(pio_va, sizeof(uint64_t), 1))
+        return EFAULT;
     uint64_t d, e, p;
     ata_dma_stats(&d, &e, &p);
-    *(uint64_t *)dma_va = d;
-    *(uint64_t *)err_va = e;
-    *(uint64_t *)pio_va = p;
+    if (copy_to_user(dma_va, &d, sizeof d) != 0) return EFAULT;
+    if (copy_to_user(err_va, &e, sizeof e) != 0) return EFAULT;
+    if (copy_to_user(pio_va, &p, sizeof p) != 0) return EFAULT;
     return 0;
 }
 
@@ -1622,13 +1751,16 @@ static int64_t sys_dma_stat(uint64_t dma_va, uint64_t err_va, uint64_t pio_va)
  * Writes ATA write-path counters to userspace. Returns 0 or -1. */
 static int64_t sys_wstat(uint64_t dma_va, uint64_t err_va, uint64_t pio_va)
 {
-    if (!dma_va || !err_va || !pio_va)
-        return -1;
+    /* Phase 20 inc.5: same conversion as sys_dma_stat. */
+    if (!user_range_ok(dma_va, sizeof(uint64_t), 1) ||
+        !user_range_ok(err_va, sizeof(uint64_t), 1) ||
+        !user_range_ok(pio_va, sizeof(uint64_t), 1))
+        return EFAULT;
     uint64_t d, e, p;
     ata_write_stats(&d, &e, &p);
-    *(uint64_t *)dma_va = d;
-    *(uint64_t *)err_va = e;
-    *(uint64_t *)pio_va = p;
+    if (copy_to_user(dma_va, &d, sizeof d) != 0) return EFAULT;
+    if (copy_to_user(err_va, &e, sizeof e) != 0) return EFAULT;
+    if (copy_to_user(pio_va, &p, sizeof p) != 0) return EFAULT;
     return 0;
 }
 
@@ -1678,9 +1810,13 @@ struct pfweights_out {
 static int64_t sys_pfweights(uint64_t mode, uint64_t out_va)
 {
     if (mode == 0) {
-        if (!out_va) return -1;
-        struct pfweights_out *o = (struct pfweights_out *)out_va;
-        prefetch_weights_read(o->w, &o->pos, &o->neg);
+        /* Phase 20 inc.5: validate, fill a kernel
+         * struct, copy out whole. NULL/bad -> EFAULT. */
+        if (!user_range_ok(out_va, sizeof(struct pfweights_out), 1))
+            return EFAULT;
+        struct pfweights_out o;
+        prefetch_weights_read(o.w, &o.pos, &o.neg);
+        if (copy_to_user(out_va, &o, sizeof o) != 0) return EFAULT;
         return 0;
     }
     if (mode == 1) { prefetch_weights_zero(); return 0; }

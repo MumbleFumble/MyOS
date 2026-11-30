@@ -70,6 +70,17 @@ struct task {
     const char   *name;
     uint64_t      cr3;          /* physical address of PML4 (0 = use current) */
     /* User-space heap (managed by SYS_SBRK) */
+    /* Kernel staging (bounce) buffer for this task's
+     * syscalls (Phase 20 inc.5): fd reads/writes and
+     * the diagnostic drains copy through here, so no
+     * fd op or drain callee ever receives a raw user
+     * pointer. Per-task ownership is the safety
+     * property: an op may block holding it (console
+     * input, ATA waits) and no other task can touch
+     * it. 4096 bytes = one page, >= every per-op cap
+     * the staging chunkers serve whole (pipe ring
+     * 1024, UDP payload 1024, pf records 32 x 128). */
+    uint8_t       stage[4096];
     uint64_t      heap_base;    /* lowest heap virtual address */
     uint64_t      heap_end;     /* current break (next free byte) */
     /* Process relationships */
