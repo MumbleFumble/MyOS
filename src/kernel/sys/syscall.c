@@ -1135,6 +1135,21 @@ struct dnsquery_args {
     long cap;
 };
 
+/* SYS_DFPROBE (Phase 20 inc.2): the deliberate double
+ * fault for the #DF/IST proof. df_probe_trigger (in
+ * exc_stubs.S) points RSP at a non-canonical address and
+ * raises #DE; delivering #DE must push the frame onto
+ * that stack, the push faults, and a fault during
+ * exception delivery is a double fault, delivered on
+ * IST1 to double_fault_handler, which prints and halts.
+ * Never returns. */
+extern void df_probe_trigger(void);
+static int64_t sys_dfprobe(void)
+{
+    df_probe_trigger();
+    return 0;   /* unreachable: the #DF handler halts */
+}
+
 static int64_t sys_dnsquery(uint64_t name_va, uint64_t server_va,
                             uint64_t args_va)
 {
@@ -1661,6 +1676,7 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t arg1, uint64_t arg2, uint64_t arg
     case SYS_SETFG:   return sys_setfg(arg1);
     case SYS_TRYWAIT: return sys_trywait(arg1);
     case SYS_DNSQUERY: return sys_dnsquery(arg1, arg2, arg3);
+    case SYS_DFPROBE: return sys_dfprobe();
     case SYS_UDPSEND: return sys_udpsend(arg1, arg2);
     case SYS_UDPRECV: return sys_udprecv(arg1, arg2);
     case SYS_CLOSE:   return sys_close(arg1);

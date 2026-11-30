@@ -129,3 +129,12 @@ void tss_set_rsp0(uint64_t rsp0)
 {
     kernel_tss.rsp0 = rsp0;
 }
+
+/* Phase 20 inc.2: IST1 is the dedicated #DF stack. The TSS
+ * is already loaded when exceptions_init runs, and the CPU
+ * reads IST entries from memory at delivery time, so
+ * setting the field here takes effect for the next #DF. */
+void tss_set_ist1(uint64_t rsp)
+{
+    kernel_tss.ist[0] = rsp;
+}

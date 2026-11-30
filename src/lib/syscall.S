@@ -270,6 +270,13 @@ sys_tcpsrv_recv:
     int  0x80
     ret
 
+/* long sys_dfprobe(void) */
+.global sys_dfprobe
+sys_dfprobe:
+    mov  rax, 54        /* SYS_DFPROBE */
+    int  0x80
+    ret
+
 /* long sys_df(struct df_out *out) */
 .global sys_df
 sys_df:

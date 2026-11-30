@@ -7,7 +7,11 @@
 #include "timer.h"
 #include "../proc/sched.h"
 
+#include "gdt.h"
+
 extern void pf_stub(void);
+extern void exc8_stub(void);
+extern void df_probe_trigger(void);
 extern void exc0_stub(void);
 extern void exc1_stub(void);
 extern void exc6_stub(void);
@@ -289,10 +293,51 @@ void exception_handler(uint64_t vec, uint64_t err, uint64_t cs)
     for (;;) __asm__ volatile("hlt");
 }
 
+/* Phase 20 inc.2: the dedicated #DF stack (IST1). 4 KiB:
+ * the handler only formats one diagnostic line through the
+ * exc_puts/exc_puthex64 path (small fixed frames, no
+ * recursion, no blocking) and halts, so a single page is
+ * ample — the same order as the stacks the other exception
+ * handlers already run on. It lives in BSS: always mapped,
+ * never demand-paged, and independent of whatever stack
+ * state provoked the fault. */
+static uint8_t df_stack[4096] __attribute__((aligned(16)));
+
+/* #DF handler (Phase 20 inc.2), entered from exc8_stub on
+ * the IST1 stack with the CPU frame's fields. A double
+ * fault means exception delivery itself failed; the
+ * interrupted context is unrecoverable by construction, so
+ * the Phase 17 ring-0 policy applies unconditionally:
+ * print the fault state and halt cleanly. Never returns. */
+void double_fault_handler(uint64_t vec, uint64_t err, uint64_t rip,
+                          uint64_t cs, uint64_t rflags, uint64_t rsp)
+{
+    exc_puts("\r\n[df] DOUBLE FAULT vector=");
+    exc_puthex64(vec);
+    exc_puts(" err=");
+    exc_puthex64(err);
+    exc_puts(" rip=");
+    exc_puthex64(rip);
+    exc_puts(" cs=");
+    exc_puthex64(cs);
+    exc_puts(" rflags=");
+    exc_puthex64(rflags);
+    exc_puts(" rsp=");
+    exc_puthex64(rsp);
+    exc_puts(" - halting\r\n");
+    __asm__ volatile("cli");
+    for (;;) __asm__ volatile("hlt");
+}
+
 void exceptions_init(void)
 {
     /* Vector 14 = #PF. 0x8E = present, ring 0, 64-bit interrupt gate. */
     idt_set_gate(14, (uint64_t)pf_stub, 0x08, 0x8E);
+    /* Phase 20 inc.2: vector 8 (#DF) on IST1, so delivery
+     * does not depend on the current stack at all — the
+     * failure mode #DF exists for is a broken stack. */
+    tss_set_ist1((uint64_t)(df_stack + sizeof(df_stack)));
+    idt_set_gate_ist(8, (uint64_t)exc8_stub, 0x08, 0x8E, 1);
     /* Phase 17 inc.2: user-reachable CPU exceptions share
      * the kill-the-task path (see exception_handler). */
     idt_set_gate(0,  (uint64_t)exc0_stub,  0x08, 0x8E);

@@ -62,3 +62,4 @@ void gdt_init(void);
 
 /* Call this after kmalloc is ready to set rsp0 (kernel stack for ring-3 tasks). */
 void tss_set_rsp0(uint64_t rsp0);
+void tss_set_ist1(uint64_t rsp);   /* Phase 20 inc.2: #DF stack */

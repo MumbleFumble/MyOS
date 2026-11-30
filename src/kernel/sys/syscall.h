@@ -89,6 +89,11 @@
                               * a result that does not fit cap; out is
                               * written only on success, whole)
                               * (Phase 19 inc.5) */
+#define SYS_DFPROBE 54       /* dfprobe(): deliberate double
+                              * fault for the #DF/IST proof;
+                              * never returns (the machine
+                              * halts in the #DF handler)
+                              * (Phase 20 inc.2) */
 
 /* Scheduling policy indices for SYS_SETPOLICY */
 #define SCHED_POLICY_RR  0   /* round-robin (default)   */

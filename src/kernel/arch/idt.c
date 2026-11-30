@@ -9,9 +9,15 @@ extern void idt_load(struct idtr*);
 
 void idt_set_gate(int n, uint64_t handler, uint16_t sel, uint8_t flags)
 {
+    idt_set_gate_ist(n, handler, sel, flags, 0);
+}
+
+void idt_set_gate_ist(int n, uint64_t handler, uint16_t sel, uint8_t flags,
+                      uint8_t ist)
+{
     idt[n].offset_low  = handler & 0xFFFF;
     idt[n].selector    = sel;
-    idt[n].ist         = 0;
+    idt[n].ist         = ist & 7;
     idt[n].type_attr   = flags;
     idt[n].offset_mid  = (handler >> 16) & 0xFFFF;
     idt[n].offset_high = (handler >> 32) & 0xFFFFFFFF;

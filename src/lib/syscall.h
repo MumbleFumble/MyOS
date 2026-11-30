@@ -104,6 +104,7 @@ long sys_trywait(long pid);
 #define SYS_UDPSEND 51
 #define SYS_UDPRECV 52
 #define SYS_DNSQUERY 53
+#define SYS_DFPROBE 54
 void *sys_sbrk(long increment);
 void  sys_clear(void);
 long  sys_getpid(void);
@@ -278,6 +279,7 @@ struct dnsquery_args {
     char *out;
     long cap;
 };
+long sys_dfprobe(void);
 long sys_dnsquery(const char *name, const unsigned char *server,
                   struct dnsquery_args *args);
 long sys_dma_stat(unsigned long *dma, unsigned long *err, unsigned long *pio);

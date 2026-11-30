@@ -639,6 +639,14 @@ static void cmd_bcprobe(const char *arg)
     puts_u(itoa((bits & 4) ? 1 : 0, buf));
     puts_u("\r\n");
 }
+static void cmd_dfprobe(const char *arg)
+{
+    (void)arg;
+    puts_u("dfprobe: raising a double fault - the machine will halt\r\n");
+    sys_dfprobe();
+    puts_u("dfprobe: returned (this should not happen)\r\n");
+}
+
 static void cmd_df(const char *arg)
 {
     (void)arg;
@@ -2617,6 +2625,7 @@ static void dispatch_command(const char *cmd, const char *arg,
     if (streq(cmd, "httpget")) { cmd_httpget(arg); return; }
     if (streq(cmd, "pfweights")) { cmd_pfweights(arg); return; }
     if (streq(cmd, "df")) { cmd_df(arg); return; }
+    if (streq(cmd, "dfprobe")) { cmd_dfprobe(arg); return; }
     if (streq(cmd, "bcprobe")) { cmd_bcprobe(arg); return; }
     if (streq(cmd, "rm")) { cmd_rm(arg); return; }
     if (streq(cmd, "mv")) { cmd_mv(arg); return; }
