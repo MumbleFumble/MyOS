@@ -563,30 +563,137 @@ static int64_t sys_trywait(uint64_t pid)
  * Returns the old break on success, -1 on failure (OOM).
  * Increment is treated as a signed value to allow shrinking too,
  * but we only support growth for now. */
-static int64_t sys_sbrk(uint64_t increment)
+/* Phase 20 inc.4: sbrk with the leaks closed.
+ * Shrink now unmaps and frees the fully released
+ * pages (before, it only moved the break and the
+ * pages stayed allocated forever). Grow is
+ * two-pass per chunk: count the unmapped pages,
+ * refuse up front when the PMM cannot cover them
+ * plus their page tables (a refused grow maps
+ * nothing), then allocate skipping pages already
+ * present (the demand window overlaps the heap
+ * base). Pass 1 counts the unmapped pages over
+ * the whole range and refuses before anything is
+ * mapped when the PMM cannot cover them, so a
+ * refused grow leaves the free count exactly
+ * unchanged; pass 2 maps in chunks, recording
+ * each VA so a mid-pass failure unmaps and frees
+ * exactly what this call allocated — heap_end
+ * unchanged, and a retry allocates the range
+ * once, never twice. The record is a static
+ * buffer: sbrk never blocks, so no second sbrk
+ * can interleave with one in progress. */
+#define SBRK_CHUNK 2048
+static uint64_t sbrk_mapped[SBRK_CHUNK];
+
+static int64_t sys_sbrk(uint64_t increment_u)
 {
     struct task *t = sched_current_task();
     if (!t->cr3) return -1;   /* kernel tasks have no user heap */
 
     uint64_t old_break = t->heap_end;
+    int64_t increment = (int64_t)increment_u;
 
     if (increment == 0)
         return (int64_t)old_break;
 
-    uint64_t new_break = old_break + increment;
+    uint64_t new_break = old_break + increment_u;
 
-    /* Map pages for the newly requested range */
+    /* Refuse a wrapped or out-of-user-range break. */
+    if (increment > 0 &&
+        (new_break <= old_break || new_break > 0x800000000000UL))
+        return -1;
+    if (increment < 0 &&
+        (new_break >= old_break || new_break < t->heap_base))
+        return -1;
+
     uint64_t page_start = (old_break + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
     uint64_t page_end   = (new_break + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
 
-    for (uint64_t va = page_start; va < page_end; va += PAGE_SIZE) {
-        uint64_t frame = pmm_alloc_page();
-        if (!frame) return -1;
-        /* Zero the frame (identity-mapped, physical == virtual in kernel) */
-        uint64_t *p = (uint64_t *)frame;
-        for (int i = 0; i < 512; i++) p[i] = 0;
-        vmm_map_page_in(t->cr3, frame, va,
-                        PAGE_PRESENT | PAGE_RW | PAGE_USER);
+    if (increment < 0) {
+        /* Shrink: release every page fully above the
+         * new break. The page containing the new
+         * break (when unaligned) stays mapped. */
+        for (uint64_t va = page_end; va < page_start; va += PAGE_SIZE) {
+            uint64_t frame = vmm_virt_to_phys(t->cr3, va);
+            if (frame) {
+                vmm_unmap_page(va);
+                pmm_free_page(frame);
+            }
+        }
+        t->heap_end = new_break;
+        return (int64_t)old_break;
+    }
+
+    /* Grow, pass 1: count the unmapped pages over
+     * the WHOLE range and refuse up front when the
+     * PMM cannot cover them plus their page tables.
+     * A refused grow has mapped nothing, so the
+     * free count and heap_end are both unchanged
+     * (the inc.4 OOM contract). */
+    uint64_t need = 0;
+    for (uint64_t v = page_start; v < page_end; v += PAGE_SIZE)
+        if (!vmm_virt_to_phys(t->cr3, v)) need++;
+    if (need == 0) {
+        t->heap_end = new_break;
+        return (int64_t)old_break;
+    }
+    /* Data frames + the tables they can need (a PT
+     * per 512 pages, a PD per 512 PTs, plus
+     * boundary slack). */
+    uint64_t tables = need / 512 + need / 262144 + 8;
+    if ((uint64_t)pmm_free_count() < need + tables)
+        return -1;
+
+    /* Pass 2: map, in chunks (the chunk record is
+     * the rollback list). Pass 1 makes a mid-pass
+     * failure a shouldn't-happen; if one occurs
+     * anyway (the table estimate ran dry), roll
+     * back the current chunk from its record and
+     * the earlier chunks by range walk — the only
+     * pages in the range that can pre-date this
+     * call are the demand window's first 16 pages
+     * at the heap base, which the walk skips. */
+    uint64_t va = page_start;
+    while (va < page_end) {
+        uint64_t chunk_end = va + (uint64_t)SBRK_CHUNK * PAGE_SIZE;
+        if (chunk_end > page_end) chunk_end = page_end;
+        uint64_t n_mapped = 0;
+        for (uint64_t v = va; v < chunk_end; v += PAGE_SIZE) {
+            if (vmm_virt_to_phys(t->cr3, v)) continue;
+            uint64_t frame = pmm_alloc_page();
+            if (!frame) goto grow_fail;
+            /* Zero the frame (identity-mapped,
+             * physical == virtual in kernel) */
+            uint64_t *p = (uint64_t *)frame;
+            for (int i = 0; i < 512; i++) p[i] = 0;
+            vmm_map_page_in(t->cr3, frame, v,
+                            PAGE_PRESENT | PAGE_RW | PAGE_USER);
+            if (vmm_virt_to_phys(t->cr3, v) != frame) {
+                /* The map itself failed (table OOM):
+                 * the frame never landed. */
+                pmm_free_page(frame);
+                goto grow_fail;
+            }
+            sbrk_mapped[n_mapped++] = v;
+            continue;
+        grow_fail:
+            for (uint64_t i = 0; i < n_mapped; i++) {
+                uint64_t fr = vmm_virt_to_phys(t->cr3, sbrk_mapped[i]);
+                vmm_unmap_page(sbrk_mapped[i]);
+                if (fr) pmm_free_page(fr);
+            }
+            for (uint64_t v = page_start; v < va; v += PAGE_SIZE) {
+                if (v < t->heap_base + 16 * PAGE_SIZE) continue;
+                uint64_t fr = vmm_virt_to_phys(t->cr3, v);
+                if (fr) {
+                    vmm_unmap_page(v);
+                    pmm_free_page(fr);
+                }
+            }
+            return -1;
+        }
+        va = chunk_end;
     }
 
     t->heap_end = new_break;
@@ -706,7 +813,13 @@ static int64_t sys_exec_impl(uint64_t name_va, uint64_t cmdline_va,
         }
     }
     fd_restore(fl);
-    if (!child) return -1;
+    if (!child) {
+        /* Phase 20 inc.4: the load succeeded but no
+         * task slot adopted the space — destroy it
+         * rather than abandoning its frames. */
+        vmm_destroy_address_space(er.cr3);
+        return -1;
+    }
     return (int64_t)child_pid;
 }
 

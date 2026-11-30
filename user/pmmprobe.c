@@ -33,6 +33,24 @@ void _start(long argc, char **argv)
         }
         puts_u("pmmprobe: cycle done\n");
     }
+    /* Phase 20 inc.4, OOM rollback case: a grow far
+     * beyond free memory must fail with the break
+     * and the free count unchanged, and a normal
+     * grow right after must still work (no
+     * double-allocation, no wedged range). */
+    {
+        struct pmmstat_out o0, o1;
+        if (sys_pmmstat(&o0) != 0) { puts_u("pmmprobe: pmmstat failed\n"); sys_exit(1); }
+        void *brk0 = sys_sbrk(0);
+        void *r = sys_sbrk(300L * 1024 * 1024);
+        if (r != (void *)-1) { puts_u("pmmprobe: huge grow did not fail\n"); sys_exit(1); }
+        if (sys_sbrk(0) != brk0) { puts_u("pmmprobe: break moved on failed grow\n"); sys_exit(1); }
+        if (sys_pmmstat(&o1) != 0) { puts_u("pmmprobe: pmmstat failed\n"); sys_exit(1); }
+        if (o1.free_pages != o0.free_pages) { puts_u("pmmprobe: free count moved on failed grow\n"); sys_exit(1); }
+        if (sys_sbrk(GROW_PAGES * 4096L) == (void *)-1) { puts_u("pmmprobe: retry grow failed\n"); sys_exit(1); }
+        if (sys_sbrk(-(GROW_PAGES * 4096L)) == (void *)-1) { puts_u("pmmprobe: retry shrink failed\n"); sys_exit(1); }
+        puts_u("pmmprobe: oom ok\n");
+    }
     puts_u("PMMPROBE DONE\n");
     sys_exit(0);
 }

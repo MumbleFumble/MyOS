@@ -49,3 +49,8 @@ uint64_t vmm_virt_to_phys(uint64_t cr3_phys, uint64_t virt);
  * Returns the physical address of the new PML4, or 0 on OOM.
  */
 uint64_t vmm_create_address_space(void);
+/* Phase 20 inc.4: free every frame a created address
+ * space owns (user leaf frames + its page-table pages
+ * + the PML4 frame). PML4[0] is the shared boot
+ * identity subtree and is never touched. */
+void vmm_destroy_address_space(uint64_t cr3_phys);

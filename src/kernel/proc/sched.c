@@ -238,6 +238,28 @@ static void sched_wake_waiters(uint32_t pid)
     }
 }
 
+/* Phase 20 inc.4: return a dead task's address space
+ * to the PMM. The cr3 field is detached FIRST (set to
+ * kernel_cr3), so a second call for the same task is
+ * a no-op and no later path can walk a dangling CR3.
+ * When the dying task is the current one, CR3 is
+ * switched to the kernel space before the walk: the
+ * kernel (code, heap, this task's kernel stack) is
+ * reachable identically under kernel_cr3 because a
+ * created space shares the boot PML4[0] subtree with
+ * it. Runs with IRQs off at every call site (the
+ * exit path's cli section, kill_mark's cli section),
+ * the same discipline as fd teardown. */
+static void task_destroy_as(struct task *t)
+{
+    if (!t || t->cr3 == 0 || t->cr3 == kernel_cr3) return;
+    uint64_t cr3 = t->cr3;
+    t->cr3 = kernel_cr3;
+    if (t == &tasks[current])
+        vmm_switch(kernel_cr3);
+    vmm_destroy_address_space(cr3);
+}
+
 void sched_current_exit(void)
 {
     /* IRQs off for the whole mark-and-wake sequence: called
@@ -258,6 +280,14 @@ void sched_current_exit(void)
 
     /* Wake any task waiting for this pid */
     sched_wake_waiters(tasks[current].pid);
+
+    /* Phase 20 inc.4: free the dying task's address
+     * space before switching away. This is the funnel
+     * every self-death takes (SYS_EXIT, the fault
+     * path, self-kill routed here by sys_kill), so
+     * the frames are back before any waiter that was
+     * just woken can observe the free count. */
+    task_destroy_as(&tasks[current]);
 
     sched_tick_cli();
     for (;;) __asm__ volatile("hlt");
@@ -304,6 +334,15 @@ static void kill_mark(struct task *t, int sig)
     t->state     = TASK_DEAD;
     sched_wake_waiters(t->pid);
     fd_teardown_task(t);
+    /* Phase 20 inc.4: free the victim's address space
+     * in the same cli section. The one exception is
+     * the caller itself (a group kill that includes
+     * its own caller): sys_kill routes the caller
+     * through sched_current_exit, which destroys its
+     * space there — freeing it here would pull the
+     * tables out from under the running caller. */
+    if (t != &tasks[current])
+        task_destroy_as(t);
 }
 
 int sched_kill_task(uint32_t pid, int sig)

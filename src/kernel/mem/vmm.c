@@ -138,6 +138,67 @@ uint64_t vmm_virt_to_phys(uint64_t cr3_phys, uint64_t virt)
     return (pt[pt_idx] & ~0xFFFUL) | off;
 }
 
+/*
+ * Destroy an address space created by
+ * vmm_create_address_space: free every user leaf
+ * frame and every page-table frame it owns, then
+ * the PML4 frame itself.
+ *
+ * Ownership rule (Phase 20 inc.4): a created
+ * space shares ONLY PML4[0] with the boot space
+ * (the identity PDPT, see create below); entries
+ * 1..511 and everything under them were allocated
+ * for this space alone (get_or_create_table only
+ * ever extends this space's own tables, and the
+ * ELF loader refuses user VAs below PML4[1], so
+ * nothing user-owned can live under PML4[0]).
+ * The walk therefore frees indices 1..511
+ * wholesale and never dereferences index 0.
+ * Leaf frames below 16 MiB are skipped as a
+ * belt-and-braces guard: PMM never hands them
+ * out, so a leaf pointing there would be an
+ * identity-region frame, not an owned one.
+ * Huge-page entries cannot occur in a created
+ * space (the allocator only builds 4 KiB
+ * leaves); the PS checks are defensive skips,
+ * not a supported case.
+ *
+ * The dead space's CR3 must not be loaded when
+ * this runs (the caller switches away first when
+ * destroying the current task's space); other
+ * tasks' TLBs cannot hold its entries because
+ * every CR3 switch flushes the TLB here.
+ */
+void vmm_destroy_address_space(uint64_t cr3_phys)
+{
+    uint64_t *pml4 = pa2va(cr3_phys & ~0xFFFUL);
+    for (int i = 1; i < 512; i++) {
+        if (!(pml4[i] & PAGE_PRESENT)) continue;
+        if (pml4[i] & 0x80) continue;
+        uint64_t *pdpt = pa2va(pml4[i] & ~0xFFFUL);
+        for (int j = 0; j < 512; j++) {
+            if (!(pdpt[j] & PAGE_PRESENT)) continue;
+            if (pdpt[j] & 0x80) continue;
+            uint64_t *pd = pa2va(pdpt[j] & ~0xFFFUL);
+            for (int k = 0; k < 512; k++) {
+                if (!(pd[k] & PAGE_PRESENT)) continue;
+                if (pd[k] & 0x80) continue;
+                uint64_t *pt = pa2va(pd[k] & ~0xFFFUL);
+                for (int l = 0; l < 512; l++) {
+                    if (!(pt[l] & PAGE_PRESENT)) continue;
+                    uint64_t frame = pt[l] & ~0xFFFUL;
+                    if (frame >= 0x1000000UL)
+                        pmm_free_page(frame);
+                }
+                pmm_free_page(pd[k] & ~0xFFFUL);
+            }
+            pmm_free_page(pdpt[j] & ~0xFFFUL);
+        }
+        pmm_free_page(pml4[i] & ~0xFFFUL);
+    }
+    pmm_free_page(cr3_phys & ~0xFFFUL);
+}
+
 uint64_t vmm_create_address_space(void)
 {
     uint64_t new_pml4_phys = alloc_pt_frame();

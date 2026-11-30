@@ -1,24 +1,25 @@
 #!/usr/bin/env bash
-# Phase 20 inc.3 (P2): PMM observability baseline.
-# Records the three free-page baselines the P3
-# leak fixes will be judged against:
-#   boot     — free pages at idle after boot
-#   runs     — after 5 runs of argtest.elf
-#   sbrk     — after pmmprobe.elf's 4 sbrk
-#              grow/shrink cycles (48 pages each)
-# Asserts the READOUT works: values parse, the
-# total is the hand-computed 65504 (pmm_init
-# sets total_frames from the end of the
-# highest USABLE e820 region: under QEMU
-# -m 256 that region ends at 0xFFE0000 —
-# 256 MiB minus the 128 KiB firmware tail —
-# and 0xFFE0000 / 4096 = 65504), a repeat read
-# with no intervening workload is stable, and
-# the counts move DOWN
-# after workloads known to allocate (today's
-# kernel never frees task memory — the deltas
-# ARE the leak, recorded here, fixed in P3).
-# It deliberately does NOT assert zero leak.
+# Phase 20 inc.3 (P2) recorded the baselines;
+# inc.4 (P3) AMENDS this test (authorised by
+# name in the inc-004 brief) from direction-only
+# to DELTA assertions against them:
+#   inc-003 baselines: boot 61354, after 5
+#   argtest.elf runs 61294 (delta 60 -- the
+#   task-death leak), after pmmprobe's sbrk
+#   cycles 61087 (delta 207 -- the sbrk leak).
+# With the destroy path and the sbrk fix, the
+# free count must return EXACTLY to the boot
+# figure after both workloads (tolerance 0:
+# teardown is synchronous in the death funnels
+# before the parent shell's next prompt, and
+# kernel stacks live in the static task array,
+# so a run's whole PMM footprint is its
+# address space). pmmprobe also runs the OOM
+# rollback case (a 300 MiB grow must fail with
+# break + free count unchanged, retry works).
+# Total stays the hand-computed 65504 (highest
+# usable e820 region ends at 0xFFE0000 under
+# QEMU -m 256; 0xFFE0000 / 4096 = 65504).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -106,16 +107,17 @@ for i in 1 2 3 4 5; do
 done
 wait_for_count "argv[0]=argtest.elf" 5 60 || fail "argtest runs did not complete"
 F_RUNS=$(read_free) || fail "post-runs pmmstat read failed"
-[ "$F_RUNS" -lt "$F_BOOT" ] || fail "free count did not drop after 5 program runs ($F_BOOT -> $F_RUNS)"
+[ "$F_RUNS" = "$F_BOOT" ] || fail "free count did not return to boot after 5 program runs ($F_BOOT -> $F_RUNS; inc-003 leak baseline was 61294)"
 
 type_word "exec pmmprobe.elf"
 wait_for_count "PMMPROBE DONE" 1 60 || fail "pmmprobe did not complete"
+grep -a -q "pmmprobe: oom ok" "$SERIAL" || fail "OOM rollback case did not pass inside pmmprobe"
 F_SBRK=$(read_free) || fail "post-sbrk pmmstat read failed"
-[ "$F_SBRK" -lt "$F_RUNS" ] || fail "free count did not drop after sbrk cycles ($F_RUNS -> $F_SBRK)"
+[ "$F_SBRK" = "$F_BOOT" ] || fail "free count did not return to boot after sbrk cycles ($F_BOOT -> $F_SBRK; inc-003 leak baseline was 61087)"
 
 type_word "frobnicate zz"
 wait_for_count "echo: frobnicate zz" 1 30 || fail "shell not alive at the end"
 
 kill -9 "$QPID" 2>/dev/null
-echo "[test] PASS: BASELINE boot=$F_BOOT after_5_argtest_runs=$F_RUNS (delta $((F_BOOT - F_RUNS))) after_sbrk_cycles=$F_SBRK (delta $((F_RUNS - F_SBRK))) total=$TOTAL"
+echo "[test] PASS: boot=$F_BOOT after_5_argtest_runs=$F_RUNS (delta $((F_RUNS - F_BOOT))) after_sbrk_cycles=$F_SBRK (delta $((F_SBRK - F_BOOT))) oom_rollback=ok total=$TOTAL (inc-003 baselines: 61354 / 61294 / 61087)"
 exit 0

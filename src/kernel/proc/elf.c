@@ -138,7 +138,7 @@ int elf_load(const uint8_t *data, uint64_t size,
         /* Allocate and map pages for this segment */
         for (uint64_t p = 0; p < npages; p++) {
             uint64_t frame = pmm_alloc_page();
-            if (!frame) return -1;
+            if (!frame) goto load_fail;
 
             /* Zero the frame (it lives in the identity-mapped region) */
             memzero(frame, PAGE_SIZE);
@@ -174,7 +174,7 @@ int elf_load(const uint8_t *data, uint64_t size,
     uint64_t stack_base = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
     for (uint32_t p = 0; p < USER_STACK_PAGES; p++) {
         uint64_t frame = pmm_alloc_page();
-        if (!frame) return -1;
+        if (!frame) goto load_fail;
         memzero(frame, PAGE_SIZE);
         vmm_map_page_in(cr3, frame, stack_base + p * PAGE_SIZE, SEG_FLAGS);
     }
@@ -261,4 +261,12 @@ int elf_load(const uint8_t *data, uint64_t size,
     out->entry  = eh->e_entry;
     out->ustack = rsp;   /* initial RSP points at argc */
     return 0;
+
+load_fail:
+    /* Phase 20 inc.4: a partial load (the segment or
+     * stack allocation ran the PMM dry) destroys the
+     * half-built space on the same path task death
+     * uses, instead of abandoning its frames. */
+    vmm_destroy_address_space(cr3);
+    return -1;
 }
