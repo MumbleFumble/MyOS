@@ -105,16 +105,19 @@ int  net_tcp_conn_recv_idx(int idx, uint8_t *out, uint32_t cap);
 void net_tcp_conn_close_idx(int idx);
 void net_tcp_conn_abort_idx(int idx);
 void net_tcp_retransmit(void);
-int  net_tcp_listen(uint16_t port);
-void net_tcp_unlisten(void);
-int  net_tcp_accepted(uint8_t ip[4], uint16_t *port);
-int  net_tcp_server_send(const uint8_t *data, uint32_t len);
-int  net_tcp_server_recv(uint8_t *out, uint32_t cap);
-int  net_tcp_server_acked(void);
-int  net_tcp_server_eof(void);
-int  net_tcp_server_state(void);
-int  net_tcp_server_close(void);
-void net_tcp_server_reset(void);
+/* TCP listeners (Phase 20 inc.9): a LISTEN slot in
+ * tcp_conns[] owned by a FILE_SOCKET description
+ * (fd_owned). Queued connections carry the listener's
+ * slot index; accept claims the oldest completed one
+ * for the accepting description. */
+int  net_tcp_listen_idx(uint16_t port, int backlog);
+int  net_tcp_accept_idx(int lidx);
+void net_tcp_listener_close_idx(int lidx);
+void net_tcp_listener_detach_idx(int lidx);
+int  net_tcp_conn_peer_idx(int idx, uint8_t ip[4],
+                           uint16_t *port);
+void net_tcp_conn_unown_idx(int idx);
+int  net_tcp_port_listened(uint16_t port);
 void net_tcp_server_tick(void);
 
 void net_stack_stats(uint32_t *arp_rx, uint32_t *arp_tx,

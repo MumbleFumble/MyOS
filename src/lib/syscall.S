@@ -395,6 +395,20 @@ sys_connect:
     int  0x80
     ret
 
+/* long sys_listen(long fd, long backlog) */
+.global sys_listen
+sys_listen:
+    mov  rax, 61        /* SYS_LISTEN */
+    int  0x80
+    ret
+
+/* long sys_accept(long fd, struct tcpaccept_out *out) */
+.global sys_accept
+sys_accept:
+    mov  rax, 62        /* SYS_ACCEPT */
+    int  0x80
+    ret
+
 /* long sys_dnsquery(const char *name, const unsigned char *server,
  *                   struct dnsquery_args *args) */
 .global sys_dnsquery

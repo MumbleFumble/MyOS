@@ -1324,6 +1324,13 @@ struct tcp_conn {
                       * even when CLOSED, so a reset husk's error
                       * state stays readable by its fd until close;
                       * cleared only by the owner's close/abort */
+    int listener;    /* server conns (Phase 20 inc.9): the
+                      * tcp_conns[] index of the owning LISTEN
+                      * slot, -1 for none; the listener owns the
+                      * conn until accept claims it (fd_owned) */
+    int backlog;     /* LISTEN slots: pending-queue bound */
+    uint32_t queued_at; /* accept FIFO stamp, set when the
+                      * handshake completes */
     /* Retransmission timing (Phase 15 inc.2): Jacobson/Karels
      * estimator in ticks (x1024 fixed point), the effective RTO
      * with backoff applied, and per-item send clocks. tx_time /
@@ -1363,6 +1370,7 @@ struct tcp_conn {
     int rto_episode;
 };
 static struct tcp_conn tcp_conns[TCP_MAX_CONN];
+static uint32_t tcp_accept_seq;   /* FIFO stamps for accept */
 /* The client connection in use by SYS_TCPECHO, or NULL. Slots in
  * state TCP_CLOSED are free. */
 
@@ -2020,12 +2028,34 @@ static void tcp_slot_free(struct tcp_conn *c)
 {
     c->state = TCP_CLOSED;
     c->is_server = 0;
+    c->listener = -1;
+    c->backlog = 0;
+    c->queued_at = 0;
     c->synack_retries = 0;
     c->rx_len = 0;
     c->tx_len = 0;
     c->fin_queued = 0;
     c->peer_fin = 0;
     tcp_re_clear(c);
+}
+
+/* Send a RST for a live connection and free its slot. */
+static void tcp_conn_reset(struct tcp_conn *c)
+{
+    tcp_send_seg(c, TCP_F_RST | TCP_F_ACK, 0, 0);
+    tcp_slot_free(c);
+}
+
+/* Received data the owner never read: contiguous bytes,
+ * a pending out-of-order FIN, or any reassembly byte. */
+static int tcp_conn_has_unread(struct tcp_conn *c)
+{
+    if (c->rx_len > 0 || c->pfin)
+        return 1;
+    for (uint32_t i = 0; i < TCP_RX_CAP; i++)
+        if (c->ooo_map[i])
+            return 1;
+    return 0;
 }
 
 /* Description close (Phase 20 inc.8): FIN on last
@@ -2041,6 +2071,14 @@ void net_tcp_conn_close_idx(int idx)
     struct tcp_conn *c = tcp_conn_idx(idx);
     if (!c)
         return;
+    /* Close with unread received data (Phase 20 inc.9):
+     * RST instead of FIN, and the slot frees at once. */
+    if ((c->state == TCP_ESTABLISHED || c->state == TCP_CLOSE_WAIT)
+        && tcp_conn_has_unread(c)) {
+        tcp_conn_reset(c);
+        c->fd_owned = 0;
+        return;
+    }
     if (c->state == TCP_ESTABLISHED || c->state == TCP_CLOSE_WAIT)
         tcp_close_conn(c);
     else if (c->state != TCP_FIN_WAIT && c->state != TCP_LAST_ACK)
@@ -2111,124 +2149,136 @@ void net_tcp_retransmit(void)
     }
 }
 
-/* ---- TCP server side (Phase 12 inc.2): listen + accept ----
- * One listening port at a time (a LISTEN slot). A bare SYN to
- * that port claims a free slot in tcp_input and completes the
- * handshake there; the functions below are the syscall-facing
- * surface. No data transfer on accepted connections yet. */
-int net_tcp_listen(uint16_t port)
+/* ---- TCP listeners (Phase 20 inc.9): the fd-shaped server ----
+ * A LISTEN slot is owned by the listener's FILE_SOCKET
+ * description (fd_owned). A bare SYN to the listening port
+ * claims a free slot in tcp_input (subject to the backlog)
+ * and completes the handshake there; the queued connection
+ * carries the listener's index until accept claims it. */
+int net_tcp_listen_idx(uint16_t port, int backlog)
 {
-    struct tcp_conn *free_slot = 0;
+    if (backlog < 1)
+        backlog = 1;
+    if (backlog > TCP_MAX_CONN)
+        backlog = TCP_MAX_CONN;
     for (int i = 0; i < TCP_MAX_CONN; i++) {
-        if (tcp_conns[i].state == TCP_LISTEN) {
-            tcp_conns[i].local_port = port;   /* one listener: move it */
-            return 0;
+        struct tcp_conn *c = &tcp_conns[i];
+        if (c->state == TCP_CLOSED && !c->fd_owned) {
+            c->state = TCP_LISTEN;
+            c->local_port = port;
+            c->is_server = 1;
+            c->fd_owned = 1;
+            c->backlog = backlog;
+            c->listener = -1;
+            c->error = 0;
+            return i;
         }
-        if (!free_slot && tcp_conns[i].state == TCP_CLOSED)
-            free_slot = &tcp_conns[i];
     }
-    if (!free_slot)
-        return -1;
-    free_slot->state = TCP_LISTEN;
-    free_slot->local_port = port;
-    free_slot->is_server = 1;
-    free_slot->error = 0;
-    return 0;
+    return -1;
 }
 
-void net_tcp_unlisten(void)
+int net_tcp_port_listened(uint16_t port)
 {
     for (int i = 0; i < TCP_MAX_CONN; i++)
-        if (tcp_conns[i].state == TCP_LISTEN)
-            tcp_slot_free(&tcp_conns[i]);
+        if (tcp_conns[i].state == TCP_LISTEN
+            && tcp_conns[i].local_port == port)
+            return 1;
+    return 0;
 }
 
-/* The accepted server connection (handshake done or closing), or
- * NULL. Client connections (is_server == 0) are never reported
- * here. */
-static struct tcp_conn *tcp_accepted_conn(void)
+/* Claim the oldest handshake-completed queued connection
+ * of listener lidx for the accepting description. */
+int net_tcp_accept_idx(int lidx)
 {
+    if (lidx < 0 || lidx >= TCP_MAX_CONN
+        || tcp_conns[lidx].state != TCP_LISTEN)
+        return -1;
+    struct tcp_conn *best = 0;
+    int best_idx = -1;
     for (int i = 0; i < TCP_MAX_CONN; i++) {
         struct tcp_conn *c = &tcp_conns[i];
-        if (c->is_server
-            && (c->state == TCP_ESTABLISHED || c->state == TCP_CLOSE_WAIT
-                || c->state == TCP_FIN_WAIT || c->state == TCP_LAST_ACK))
-            return c;
-    }
-    return 0;
-}
-
-int net_tcp_accepted(uint8_t ip[4], uint16_t *port)
-{
-    struct tcp_conn *c = tcp_accepted_conn();
-    if (!c || (c->state != TCP_ESTABLISHED && c->state != TCP_CLOSE_WAIT))
-        return 0;
-    ip_copy(ip, c->peer_ip);
-    *port = c->peer_port;
-    return 1;
-}
-
-/* Server data surface (Phase 12 inc.3): the same per-connection
- * helpers on the accepted slot. With no accepted slot, acked and
- * eof report 1 so send/recv/close wait loops terminate instead
- * of spinning on a torn-down connection. */
-int net_tcp_server_send(const uint8_t *data, uint32_t len)
-{
-    struct tcp_conn *c = tcp_accepted_conn();
-    if (!c || !tcp_conn_can_send(c) || c->tx_len > 0 || len > TCP_TX_CAP)
-        return -1;
-    tcp_conn_queue_tx(c, data, len);
-    return 0;
-}
-
-int net_tcp_server_recv(uint8_t *out, uint32_t cap)
-{
-    struct tcp_conn *c = tcp_accepted_conn();
-    if (!c)
-        return 0;
-    return tcp_conn_recv(c, out, cap);
-}
-
-int net_tcp_server_acked(void)
-{
-    struct tcp_conn *c = tcp_accepted_conn();
-    if (!c)
-        return 1;
-    return tcp_conn_acked(c);
-}
-
-int net_tcp_server_eof(void)
-{
-    struct tcp_conn *c = tcp_accepted_conn();
-    if (!c)
-        return 1;
-    return tcp_conn_eof(c);
-}
-
-int net_tcp_server_state(void)
-{
-    struct tcp_conn *c = tcp_accepted_conn();
-    return c ? c->state : TCP_CLOSED;
-}
-
-int net_tcp_server_close(void)
-{
-    struct tcp_conn *c = tcp_accepted_conn();
-    if (!c)
-        return -1;
-    tcp_close_conn(c);
-    return 0;
-}
-
-void net_tcp_server_reset(void)
-{
-    for (int i = 0; i < TCP_MAX_CONN; i++) {
-        struct tcp_conn *c = &tcp_conns[i];
-        if (c->is_server && c->state != TCP_LISTEN) {
-            tcp_slot_free(c);
-            c->error = 0;
+        if (c->listener == lidx && !c->fd_owned
+            && (c->state == TCP_ESTABLISHED
+                || c->state == TCP_CLOSE_WAIT)
+            && (!best || c->queued_at < best->queued_at)) {
+            best = c;
+            best_idx = i;
         }
     }
+    if (!best)
+        return -1;
+    best->fd_owned = 1;
+    best->listener = -1;   /* ownership moves to the
+                            * accepting description; the
+                            * listener no longer scans it
+                            * (a FIN_WAIT accepted conn must
+                            * not be mistaken for queued) */
+    return best_idx;
+}
+
+/* Listener close (Phase 20 inc.9): every queued-but-
+ * unaccepted connection is reset (RST) and freed;
+ * already-accepted connections belong to their own
+ * descriptions and are unaffected. The listener slot
+ * itself frees and ownership ends. */
+void net_tcp_listener_close_idx(int lidx)
+{
+    if (lidx < 0 || lidx >= TCP_MAX_CONN)
+        return;
+    struct tcp_conn *lst = &tcp_conns[lidx];
+    if (lst->state != TCP_LISTEN)
+        return;
+    for (int i = 0; i < TCP_MAX_CONN; i++) {
+        struct tcp_conn *c = &tcp_conns[i];
+        if (i != lidx && c->listener == lidx
+            && c->state != TCP_CLOSED)
+            tcp_conn_reset(c);
+    }
+    tcp_slot_free(lst);
+    lst->fd_owned = 0;
+}
+
+/* Hand a claimed connection back to its listener's
+ * queue (accept could not install an fd for it). */
+void net_tcp_conn_unown_idx(int idx)
+{
+    struct tcp_conn *c = tcp_conn_idx(idx);
+    if (c)
+        c->fd_owned = 0;
+}
+
+/* Listener teardown on owner DEATH (Phase 20 inc.9):
+ * the listener slot frees, but queued connections are
+ * DETACHED (listener = -1), not reset - the inc.6
+ * orphan semantics: a half-open slot keeps
+ * retransmitting its SYN-ACKs from the RX task and is
+ * cleaned up by SYN_RCVD expiry. An explicit close
+ * (net_tcp_listener_close_idx) resets them instead. */
+void net_tcp_listener_detach_idx(int lidx)
+{
+    if (lidx < 0 || lidx >= TCP_MAX_CONN)
+        return;
+    struct tcp_conn *lst = &tcp_conns[lidx];
+    if (lst->state != TCP_LISTEN)
+        return;
+    for (int i = 0; i < TCP_MAX_CONN; i++) {
+        struct tcp_conn *c = &tcp_conns[i];
+        if (i != lidx && c->listener == lidx
+            && c->state != TCP_CLOSED)
+            c->listener = -1;
+    }
+    tcp_slot_free(lst);
+    lst->fd_owned = 0;
+}
+
+int net_tcp_conn_peer_idx(int idx, uint8_t ip[4], uint16_t *port)
+{
+    struct tcp_conn *c = tcp_conn_idx(idx);
+    if (!c)
+        return -1;
+    ip_copy(ip, c->peer_ip);
+    *port = c->peer_port;
+    return 0;
 }
 
 /* Retransmit drivers for server slots (SYN-ACK and FIN), called
@@ -2320,7 +2370,22 @@ static void tcp_input(const uint8_t *f, uint16_t len, uint16_t ip_total)
                     ns = &tcp_conns[i];
             }
             if (lst) {
-                if (ns) {
+                int lidx = (int)(lst - tcp_conns);
+                int queued = 0;
+                for (int i = 0; i < TCP_MAX_CONN; i++) {
+                    struct tcp_conn *q = &tcp_conns[i];
+                    if (q->listener == lidx && !q->fd_owned
+                        && (q->state == TCP_SYN_RCVD
+                            || q->state == TCP_ESTABLISHED
+                            || q->state == TCP_CLOSE_WAIT))
+                        queued++;
+                }
+                /* Backlog full (Phase 20 inc.9): the SYN is
+                 * dropped silently - no RST, no slot consumed;
+                 * the peer's retransmit can succeed once a
+                 * queue slot frees. Table full (ns == 0) drops
+                 * the same way. */
+                if (ns && queued < lst->backlog) {
                     ip_copy(ns->peer_ip, src_ip);
                     mac_copy(ns->peer_mac, f + 6);
                     ns->peer_port = sport;
@@ -2336,6 +2401,7 @@ static void tcp_input(const uint8_t *f, uint16_t len, uint16_t ip_total)
                     ns->error = 0;
                     ns->synack_retries = 0;
                     ns->is_server = 1;
+                    ns->listener = lidx;
                     tcp_re_clear(ns);
                     tcp_rtt_init(ns);
                     ns->state = TCP_SYN_RCVD;
@@ -2410,6 +2476,7 @@ static void tcp_input(const uint8_t *f, uint16_t len, uint16_t ip_total)
         } else if ((flags & TCP_F_ACK) && ack == c->snd_nxt) {
             c->snd_una = ack;
             c->state = TCP_ESTABLISHED;
+            c->queued_at = ++tcp_accept_seq;
             if (!c->tx_rexmit) {
                 tcp_rtt_sample(c, (uint32_t)timer_ticks() - c->tx_time);
                 /* The handshake ACK covers new sequence space

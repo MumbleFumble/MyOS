@@ -189,6 +189,7 @@ static void desc_put(struct file *f)
     if (f->ops && f->ops->close) f->ops->close(f);
     fl = fd_cli_save();
     f->node = 0; f->ops = 0; f->offset = 0; f->flags = 0;
+    f->bound_port = 0;
     f->refcount = 0;
     fd_restore(fl);
 }
@@ -215,10 +216,21 @@ static void fd_release(struct task *t, int fd)
  * the FILE_STATIC console descriptions, so the shared
  * console is never counted, closed or freed -- only the
  * dying task's own slots go away. */
+/* >0 while fd_teardown_task runs (death teardown, from
+ * the exit path, kill_mark, or the fault path - all
+ * under cli). A counter, not a per-task flag: kill_mark
+ * tears down the VICTIM's fds from the killer's
+ * context, so the current task is not the owner. */
+static int fd_teardown_depth;
+
 void fd_teardown_task(struct task *t)
 {
+    t->in_teardown = 1;
+    fd_teardown_depth++;
     for (int fd = 0; fd < MAX_FDS; fd++)
         if (t->fds[fd]) fd_release(t, fd);
+    fd_teardown_depth--;
+    t->in_teardown = 0;
 }
 
 /* fd.h: all slots free except the pinned console fds 0/1/2. */
@@ -356,6 +368,7 @@ static struct file *desc_grab_raw(void)
     if (f) {
         f->node = 0; f->ops = 0; f->offset = 0; f->flags = 0;
         f->nonblock = 0;
+        f->bound_port = 0;
         f->refcount = 1;
     }
     fd_restore(fl);
@@ -1440,119 +1453,6 @@ struct tcpaccept_out {
     uint16_t _pad;
 };
 
-/* SYS_TCPLISTEN (Phase 12): start listening on a port (one
- * listener at a time). SYS_TCPACCEPT blocks in 100 ms slices
- * (up to ~30 s) until a handshake completes, driving SYN-ACK
- * retransmits from the wait loop. SYS_TCPSRV_CLOSE FINs the
- * accepted connection, waits (bounded) for the close to finish,
- * then frees the accepted slot and removes the listener. */
-static int64_t sys_tcplisten(uint64_t port)
-{
-    if (port == 0 || port > 65535) return -1;
-    return net_tcp_listen((uint16_t)port);
-}
-
-static int64_t sys_tcpaccept(uint64_t out_va)
-{
-    /* The out range is validated BEFORE the wait
-     * (Phase 19 inc.2): a bad pointer is EFAULT
-     * immediately, not after a 30 s block or when a
-     * connection happens to arrive. The result is
-     * staged in a kernel struct and copied out. */
-    if (!user_range_ok(out_va, sizeof(struct tcpaccept_out), 1))
-        return EFAULT;
-    struct tcpaccept_out o;
-    for (int i = 0; i < 300; i++) {
-        if (net_tcp_accepted(o.ip, &o.port)) {
-            if (copy_to_user(out_va, &o, sizeof(o)))
-                return EFAULT;
-            return 0;
-        }
-        sched_block_current((uint64_t)timer_ticks() + 10);
-    }
-    /* Timeout (Phase 12 inc.4, review-001): release the listener
-     * and any half-open slot instead of leaking them. */
-    net_tcp_server_reset();
-    net_tcp_unlisten();
-    return -1;
-}
-
-static int64_t sys_tcpsrv_close(void)
-{
-    /* No accepted connection (e.g. it was killed by an RST, or
-     * this is the accept-timeout cleanup): still release the
-     * listener and any server slot (Phase 12 inc.4, review-001). */
-    if (net_tcp_server_close() != 0) {
-        net_tcp_server_reset();
-        net_tcp_unlisten();
-        return -1;
-    }
-    for (int i = 0; i < 50; i++) {
-        if (net_tcp_server_state() == NET_TCP_CLOSED) break;
-        sched_block_current((uint64_t)timer_ticks() + 10);
-    }
-    net_tcp_server_reset();
-    net_tcp_unlisten();
-    return 0;
-}
-
-/* SYS_TCPSRV_SEND / SYS_TCPSRV_RECV (Phase 12 inc.3): data on
- * the accepted server connection. Send stages through a kernel
- * buffer, waits for the one-segment tx slot, then for the ACK;
- * recv blocks until data, EOF, or a ~60 s bound (0 = EOF or
- * timeout, -1 = no connection). The server retransmit tick
- * is driven by the network RX task (Phase 20 inc.6), not by
- * these wait loops. */
-static int64_t sys_tcpsrv_send(uint64_t data_va, uint64_t len)
-{
-    if (len == 0 || len > 1024) return -1;
-    static uint8_t skbuf[1024];
-    /* Staged via copy_from_user before any network
-     * action (Phase 19 inc.2): a bad data pointer is
-     * EFAULT and nothing is sent. */
-    if (copy_from_user(skbuf, data_va, len)) return EFAULT;
-    for (int i = 0; i < 50; i++) {
-        if (net_tcp_server_send(skbuf, (uint32_t)len) == 0) goto sent;
-        if (net_tcp_server_state() == NET_TCP_CLOSED) return -1;
-        sched_block_current((uint64_t)timer_ticks() + 10);
-    }
-    return -1;
-  sent:
-    for (int i = 0; i < 50; i++) {
-        if (net_tcp_server_acked()) {
-            if (net_tcp_server_state() == NET_TCP_CLOSED) return -1;
-            return (int64_t)len;
-        }
-        sched_block_current((uint64_t)timer_ticks() + 10);
-    }
-    return -1;
-}
-
-static int64_t sys_tcpsrv_recv(uint64_t out_va, uint64_t cap)
-{
-    if (cap == 0 || cap > 2048) return -1;
-    /* The out range is validated up front and the
-     * data is staged through a kernel buffer (Phase
-     * 19 inc.2): net_tcp_server_recv no longer
-     * writes into user memory. A bad out pointer is
-     * EFAULT before anything is received. */
-    if (!user_range_ok(out_va, cap, 1)) return EFAULT;
-    static uint8_t rkbuf[2048];
-    for (int i = 0; i < 600; i++) {
-        int n = net_tcp_server_recv(rkbuf, (uint32_t)cap);
-        if (n > 0) {
-            if (copy_to_user(out_va, rkbuf, (uint64_t)n))
-                return EFAULT;
-            return n;
-        }
-        if (net_tcp_server_eof()) return 0;
-        if (net_tcp_server_state() == NET_TCP_CLOSED) return 0;
-        sched_block_current((uint64_t)timer_ticks() + 10);
-    }
-    return 0;
-}
-
-
 /* UDP socket fds (Phase 20 inc.7): SYS_SOCKET /
  * SYS_BIND / SYS_SENDTO / SYS_RECVFROM. A socket is
  * a FILE_SOCKET description whose net.c socket id
@@ -1630,12 +1530,103 @@ static int64_t tcp_op_write(struct file *f, const uint8_t *buf,
 
 static int64_t tcp_desc_close(struct file *f)
 {
+    if (f->flags & FILE_LISTEN) {
+        /* Listener close (Phase 20 inc.9): an explicit
+         * close resets and frees every queued-but-
+         * unaccepted connection with the listener
+         * slot. On owner DEATH (fd teardown) the queued
+         * connections are only detached instead: the
+         * inc.6 orphan semantics keep a half-open slot
+         * retransmitting from the RX task until
+         * SYN_RCVD expiry cleans it up. */
+        if (fd_teardown_depth > 0)
+            net_tcp_listener_detach_idx(f->sock);
+        else
+            net_tcp_listener_close_idx(f->sock);
+        return 0;
+    }
     if (f->sock >= 0) net_tcp_conn_close_idx(f->sock);
     return 0;
 }
 static const struct fd_ops tcp_socket_ops = {
     .read = tcp_op_read, .write = tcp_op_write, .close = tcp_desc_close
 };
+
+/* SYS_LISTEN / SYS_ACCEPT (Phase 20 inc.9): the
+ * fd-shaped TCP server surface. listen marks a bound
+ * stream socket as a listener owning a LISTEN slot in
+ * tcp_conns[]; accept claims the oldest queued
+ * connection for a NEW description (its own fd) and
+ * optionally reports the peer through out (validated
+ * BEFORE a connection is claimed, so a refused accept
+ * allocates nothing). Blocking accept sleeps in
+ * 10-tick slices at the syscall layer; a non-blocking
+ * listener's empty queue returns E_WOULDBLOCK. */
+static int64_t sys_listen(uint64_t fd, uint64_t backlog)
+{
+    struct file *f = fd_get(fd);
+    if (!f || !(f->flags & FILE_SOCKET)
+        || !(f->flags & FILE_STREAM)) return -1;
+    if (f->flags & FILE_LISTEN) return -1;
+    if (f->sock >= 0) return -1;          /* connected */
+    if (f->bound_port == 0) return -1;    /* unbound */
+    int idx = net_tcp_listen_idx(f->bound_port, (int)backlog);
+    if (idx < 0) return -1;               /* table full */
+    f->sock = idx;
+    f->flags |= FILE_LISTEN;
+    return 0;
+}
+
+static int64_t sys_accept(uint64_t fd, uint64_t out_va)
+{
+    struct file *f = fd_get(fd);
+    if (!f || !(f->flags & FILE_LISTEN)) return -1;
+    struct task *t = sched_current_task();
+    for (;;) {
+        if (out_va != 0
+            && !user_range_ok(out_va,
+                              sizeof(struct tcpaccept_out), 1))
+            return EFAULT;
+        int idx = net_tcp_accept_idx(f->sock);
+        if (idx >= 0) {
+            int slot = -1;
+            for (int s = 3; s < MAX_FDS; s++)
+                if (!t->fds[s]) { slot = s; break; }
+            struct file *nf = slot >= 0 ? desc_grab_raw() : 0;
+            if (!nf) {
+                /* No fd room: hand the connection back
+                 * to the queue unowned. */
+                net_tcp_conn_unown_idx(idx);
+                return -1;
+            }
+            nf->ops = &tcp_socket_ops;
+            nf->flags = FILE_SOCKET | FILE_STREAM;
+            nf->sock = idx;
+            /* The accepted description starts BLOCKING
+             * even on a non-blocking listener: NONBLOCK
+             * is a creation-time property of socket(),
+             * not inherited through accept (Linux
+             * semantics) - a polling builtin's accepted
+             * fd must still read/write blocking. */
+            nf->nonblock = 0;
+            t->fds[slot] = nf;
+            if (out_va != 0) {
+                struct tcpaccept_out o;
+                net_tcp_conn_peer_idx(idx, o.ip, &o.port);
+                if (copy_to_user(out_va, &o, sizeof(o))) {
+                    /* The fd is installed and owns the
+                     * connection; only the report failed. */
+                    return EFAULT;
+                }
+            }
+            return slot;
+        }
+        if (f->nonblock) return E_WOULDBLOCK;
+        sched_block_current((uint64_t)timer_ticks() + 10);
+    }
+}
+
+
 
 /* SYS_CONNECT: claims a tcp_conns[] slot and
  * sends the SYN (net_tcp_connect_idx), then, for
@@ -1728,6 +1719,17 @@ static int64_t sys_bind(uint64_t fd, uint64_t port)
     struct file *f = fd_get(fd);
     if (!f || !(f->flags & FILE_SOCKET)) return -1;
     if (port == 0 || port > 65535) return -1;
+    if (f->flags & FILE_STREAM) {
+        /* Stream bind (Phase 20 inc.9): the port is
+         * recorded on the description for SYS_LISTEN;
+         * no net state is claimed until listen. Refused:
+         * already bound, already connected/listening,
+         * or another listener holds the port. */
+        if (f->bound_port != 0 || f->sock >= 0) return -1;
+        if (net_tcp_port_listened((uint16_t)port)) return -1;
+        f->bound_port = (uint16_t)port;
+        return 0;
+    }
     return net_sock_bind(f->sock, (uint16_t)port);
 }
 
@@ -2019,11 +2021,17 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t arg1, uint64_t arg2, uint64_t arg
      * default); its callers ported to TCP socket
      * fds in the same step. */
     case SYS_TCPECHO: return -1;
-    case SYS_TCPLISTEN: return sys_tcplisten(arg1);
-    case SYS_TCPACCEPT: return sys_tcpaccept(arg1);
-    case SYS_TCPSRV_CLOSE: return sys_tcpsrv_close();
-    case SYS_TCPSRV_SEND: return sys_tcpsrv_send(arg1, arg2);
-    case SYS_TCPSRV_RECV: return sys_tcpsrv_recv(arg1, arg2);
+    /* Phase 20 inc.9: SYS_TCPLISTEN (36), SYS_TCPACCEPT
+     * (37), SYS_TCPSRV_CLOSE (38), SYS_TCPSRV_SEND (39)
+     * and SYS_TCPSRV_RECV (40) are retired to ENOSYS -
+     * TCP servers are socket fds now (SYS_LISTEN /
+     * SYS_ACCEPT plus the fd calls). The lib stubs
+     * remain for the netbad retirement assertions. */
+    case SYS_TCPLISTEN: return -1;
+    case SYS_TCPACCEPT: return -1;
+    case SYS_TCPSRV_CLOSE: return -1;
+    case SYS_TCPSRV_SEND: return -1;
+    case SYS_TCPSRV_RECV: return -1;
     case SYS_DF: return sys_df(arg1);
     case SYS_PMMSTAT: return sys_pmmstat(arg1);
     case SYS_BCACHE_PROBE: return sys_bcache_probe(arg1);
@@ -2047,6 +2055,8 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t arg1, uint64_t arg2, uint64_t arg
     case SYS_SENDTO:  return sys_sendto(arg1, arg2, arg3);
     case SYS_RECVFROM: return sys_recvfrom(arg1, arg2);
     case SYS_CONNECT: return sys_connect(arg1, arg2, arg3);
+    case SYS_LISTEN:  return sys_listen(arg1, arg2);
+    case SYS_ACCEPT:  return sys_accept(arg1, arg2);
     case SYS_CLOSE:   return sys_close(arg1);
     case SYS_READDIR: return sys_readdir(arg1, arg2);
     case SYS_TIME:    return sys_time(arg1);

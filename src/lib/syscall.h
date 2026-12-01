@@ -111,6 +111,8 @@ long sys_trywait(long pid);
 #define SYS_SENDTO 58
 #define SYS_RECVFROM 59
 #define SYS_CONNECT 60
+#define SYS_LISTEN 61
+#define SYS_ACCEPT 62
 
 /* Socket constants (Phase 20 inc.7), mirrored in
  * the kernel header. SOCK_NONBLOCK sets O_NONBLOCK
@@ -256,6 +258,8 @@ struct connect_args {
     unsigned short port;
 };
 long sys_connect(long fd, const unsigned char *ip, struct connect_args *args);
+long sys_listen(long fd, long backlog);
+long sys_accept(long fd, struct tcpaccept_out *out);
 struct pfweights_out {
     int w[13];
     unsigned int pos;

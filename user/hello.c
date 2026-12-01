@@ -602,6 +602,27 @@ static long tcp_exchange(const unsigned char *ip, unsigned short port,
 }
 
 /* tcpecho <ip> <port> <text>: one TCP round trip (Phase 9; Phase 20 inc.8: over a socket fd via tcp_exchange). */
+/* Poll-accept with the Phase 12 builtin timeout
+ * (~30 s): the server builtins listen on a NONBLOCK
+ * socket and poll sys_accept, so an idle or flooded
+ * listener still reports "accept timed out" and
+ * cleans up, exactly as the retired SYS_TCPACCEPT
+ * did. The accepted fd itself is blocking (accept
+ * does not inherit NONBLOCK). */
+static long accept_wait(long lfd, struct tcpaccept_out *o)
+{
+    sys_time_t t0, t1;
+    sys_time(&t0);
+    long start = (long)t0.hours * 3600 + (long)t0.minutes * 60 + t0.seconds;
+    for (;;) {
+        long c = sys_accept(lfd, o);
+        if (c >= 3) return c;
+        sys_time(&t1);
+        long now = (long)t1.hours * 3600 + (long)t1.minutes * 60 + t1.seconds;
+        if (now - start >= 30) return -1;
+    }
+}
+
 static void cmd_tcplisten(const char *arg)
 {
     char buf[16];
@@ -612,15 +633,21 @@ static void cmd_tcplisten(const char *arg)
         puts_u("usage: tcplisten <port>\r\n");
         return;
     }
-    if (sys_tcplisten(port) != 0) { puts_u("tcplisten: listen failed\r\n"); return; }
+    long lfd = sys_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (lfd < 0 || sys_bind(lfd, port) != 0 || sys_listen(lfd, 4) != 0) {
+        if (lfd >= 0) sys_close(lfd);
+        puts_u("tcplisten: listen failed\r\n"); return;
+    }
     struct tcpaccept_out o;
-    if (sys_tcpaccept(&o) != 0) { sys_tcpsrv_close(); puts_u("tcplisten: accept timed out\r\n"); return; }
+    long cfd = accept_wait(lfd, &o);
+    if (cfd < 0) { sys_close(lfd); puts_u("tcplisten: accept timed out\r\n"); return; }
     puts_u("tcplisten: accepted ");
     print_ip(o.ip);
     puts_u(":");
     puts_u(itoa((long)o.port, buf));
     puts_u("\r\n");
-    sys_tcpsrv_close();
+    sys_close(cfd);
+    sys_close(lfd);
     puts_u("tcplisten: closed\r\n");
 }
 
@@ -634,9 +661,14 @@ static void cmd_tcpechosrv(const char *arg)
         puts_u("usage: tcpechosrv <port>\r\n");
         return;
     }
-    if (sys_tcplisten(port) != 0) { puts_u("tcpechosrv: listen failed\r\n"); return; }
+    long lfd = sys_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (lfd < 0 || sys_bind(lfd, port) != 0 || sys_listen(lfd, 4) != 0) {
+        if (lfd >= 0) sys_close(lfd);
+        puts_u("tcpechosrv: listen failed\r\n"); return;
+    }
     struct tcpaccept_out o;
-    if (sys_tcpaccept(&o) != 0) { sys_tcpsrv_close(); puts_u("tcpechosrv: accept timed out\r\n"); return; }
+    long cfd = accept_wait(lfd, &o);
+    if (cfd < 0) { sys_close(lfd); puts_u("tcpechosrv: accept timed out\r\n"); return; }
     puts_u("tcpechosrv: accepted ");
     print_ip(o.ip);
     puts_u(":");
@@ -644,11 +676,18 @@ static void cmd_tcpechosrv(const char *arg)
     puts_u("\r\n");
     static unsigned char ebuf[512];
     for (;;) {
-        long n = sys_tcpsrv_recv(ebuf, 512);
+        long n = sys_read(cfd, ebuf, 512);
         if (n <= 0) break;
-        if (sys_tcpsrv_send(ebuf, n) < 0) break;
+        long off = 0;
+        while (off < n) {
+            long w = sys_write(cfd, ebuf + off, n - off);
+            if (w < 0) break;
+            off += w;
+        }
+        if (off < n) break;
     }
-    sys_tcpsrv_close();
+    sys_close(cfd);
+    sys_close(lfd);
     puts_u("tcpechosrv: closed\r\n");
 }
 
@@ -724,12 +763,12 @@ static void cmd_df(const char *arg)
  * replies HTTP/1.0 200 with the named MyFS file as the body,
  * or 404 with a short body when the file does not exist. Files
  * are served up to an 8192-byte cap. */
-static int httpd_send(const unsigned char *p, long n)
+static int httpd_send(long cfd, const unsigned char *p, long n)
 {
     while (n > 0) {
-        long chunk = n > 512 ? 512 : n;
-        if (sys_tcpsrv_send(p, chunk) < 0) return -1;
-        p += chunk; n -= chunk;
+        long w = sys_write(cfd, p, n);
+        if (w < 0) return -1;
+        p += w; n -= w;
     }
     return 0;
 }
@@ -750,9 +789,14 @@ static void cmd_httpd(const char *arg)
         puts_u("usage: httpd <port> <file>\r\n");
         return;
     }
-    if (sys_tcplisten(port) != 0) { puts_u("httpd: listen failed\r\n"); return; }
+    long lfd = sys_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (lfd < 0 || sys_bind(lfd, port) != 0 || sys_listen(lfd, 4) != 0) {
+        if (lfd >= 0) sys_close(lfd);
+        puts_u("httpd: listen failed\r\n"); return;
+    }
     struct tcpaccept_out o;
-    if (sys_tcpaccept(&o) != 0) { sys_tcpsrv_close(); puts_u("httpd: accept timed out\r\n"); return; }
+    long cfd = accept_wait(lfd, &o);
+    if (cfd < 0) { sys_close(lfd); puts_u("httpd: accept timed out\r\n"); return; }
     puts_u("httpd: accepted ");
     print_ip(o.ip);
     puts_u(":");
@@ -761,7 +805,7 @@ static void cmd_httpd(const char *arg)
     static unsigned char rbuf[512];
     long rlen = 0;
     while (rlen < 512) {
-        long n = sys_tcpsrv_recv(rbuf + rlen, 512 - rlen);
+        long n = sys_read(cfd, rbuf + rlen, 512 - rlen);
         if (n <= 0) break;
         rlen += n;
         if (rlen >= 2 && rbuf[rlen - 2] == '\r' && rbuf[rlen - 1] == '\n') break;
@@ -773,7 +817,7 @@ static void cmd_httpd(const char *arg)
         long fd = sys_open(fname);
         if (fd < 0) {
             const char *h = "HTTP/1.0 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found";
-            httpd_send((const unsigned char *)h, slen_u(h));
+            httpd_send(cfd, (const unsigned char *)h, slen_u(h));
         } else {
             long flen = 0;
             long r;
@@ -788,11 +832,12 @@ static void cmd_httpd(const char *arg)
             while (num[k]) hdr[hp++] = num[k++];
             hdr[hp++] = '\r'; hdr[hp++] = '\n'; hdr[hp++] = '\r'; hdr[hp++] = '\n';
             hdr[hp] = 0;
-            if (httpd_send((const unsigned char *)hdr, hp) == 0)
-                httpd_send(fbuf, flen);
+            if (httpd_send(cfd, (const unsigned char *)hdr, hp) == 0)
+                httpd_send(cfd, fbuf, flen);
         }
     }
-    sys_tcpsrv_close();
+    sys_close(cfd);
+    sys_close(lfd);
     puts_u("httpd: closed\r\n");
 }
 

@@ -108,6 +108,14 @@
                               * description's handshake is still in
                               * flight, EFAULT on a bad pointer
                               * (Phase 20 inc.8) */
+#define SYS_LISTEN 61        /* listen(fd, backlog) -> 0 or -1:
+                              * marks a bound stream socket as a
+                              * listener (Phase 20 inc.9) */
+#define SYS_ACCEPT 62        /* accept(fd, out) -> new fd for the
+                              * next queued connection, -2 on a
+                              * non-blocking listener's empty
+                              * queue, EFAULT on a bad out pointer
+                              * (Phase 20 inc.9) */
 
 /* Socket constants (Phase 20 inc.7), mirrored in
  * src/lib/syscall.h. SOCK_NONBLOCK is a bit in the

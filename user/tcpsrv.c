@@ -6,9 +6,10 @@
  * mid-service. This ELF is the same listen / accept
  * / echo / close sequence through the lib stubs in
  * its OWN task, so scripts/test_tcpidle.sh can kill
- * it with Ctrl-C while it sits in sys_tcpsrv_recv
+ * it with Ctrl-C while it sits in a blocking read
  * and watch the orphaned half-open slot's SYN-ACKs
  * keep retransmitting from the RX task alone.
+ * (Phase 20 inc.9: ported to fd calls.)
  * Usage: tcpsrv.elf <port> */
 #include "../src/lib/syscall.h"
 
@@ -49,10 +50,15 @@ void _start(long argc, char **argv)
     const char *p = argv[1];
     while (*p >= '0' && *p <= '9') { port = port * 10 + (*p - '0'); p++; }
     if (port == 0 || port > 65535) { puts_u("tcpsrv: bad port\n"); sys_exit(1); }
-    if (sys_tcplisten(port) != 0) { puts_u("tcpsrv: listen failed\n"); sys_exit(1); }
+    long lfd = sys_socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 3 || sys_bind(lfd, port) != 0
+        || sys_listen(lfd, 4) != 0) {
+        puts_u("tcpsrv: listen failed\n"); sys_exit(1);
+    }
     struct tcpaccept_out o;
-    if (sys_tcpaccept(&o) != 0) {
-        sys_tcpsrv_close();
+    long cfd = sys_accept(lfd, &o);
+    if (cfd < 3) {
+        sys_close(lfd);
         puts_u("tcpsrv: accept timed out\n");
         sys_exit(1);
     }
@@ -63,11 +69,18 @@ void _start(long argc, char **argv)
     puts_u("\n");
     static unsigned char ebuf[512];
     for (;;) {
-        long n = sys_tcpsrv_recv(ebuf, 512);
+        long n = sys_read(cfd, ebuf, 512);
         if (n <= 0) break;
-        if (sys_tcpsrv_send(ebuf, n) < 0) break;
+        long off = 0;
+        while (off < n) {
+            long w = sys_write(cfd, ebuf + off, n - off);
+            if (w < 0) break;
+            off += w;
+        }
+        if (off < n) break;
     }
-    sys_tcpsrv_close();
+    sys_close(cfd);
+    sys_close(lfd);
     puts_u("tcpsrv: closed\n");
     sys_exit(0);
 }

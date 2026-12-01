@@ -32,6 +32,9 @@ struct task;
 #define FILE_SOCKET 0x8u   /* socket description (Phase 20 inc.7) */
 #define FILE_STREAM 0x10u  /* the socket is a TCP stream socket
                             * (Phase 20 inc.8); clear = datagram */
+#define FILE_LISTEN 0x20u  /* the stream socket is a listener
+                            * (Phase 20 inc.9): f->sock is the
+                            * LISTEN slot in tcp_conns[] */
 
 /* Would-block sentinel for non-blocking pipe I/O (Phase 14
  * inc.3): distinct from -1 (error) and 0 (EOF) so a caller
@@ -57,6 +60,10 @@ struct file {
     uint64_t             offset;   /* byte position, shared by all aliases */
     int32_t              refcount; /* aliases; pool entries: 0 = free */
     uint32_t             flags;    /* FILE_STATIC for the console descriptions */
+    uint16_t             bound_port; /* stream sockets (Phase 20
+                                    * inc.9): the port SYS_BIND
+                                    * recorded, consumed by
+                                    * SYS_LISTEN; 0 = unbound */
     uint32_t             nonblock; /* O_NONBLOCK state (Phase 20 inc.7):
                                     * description-wide, shared by dup2
                                     * aliases; set at socket creation,

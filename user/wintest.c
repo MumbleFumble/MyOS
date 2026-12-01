@@ -59,23 +59,28 @@ void _start(void)
     long r;
 
     puts_u("wintest: start\r\n");
-    if (sys_tcplisten(8080) != 0) {
+    /* Phase 20 inc.9: the server surface is fd calls
+     * now (socket/bind/listen/accept/read/write). */
+    long lfd = sys_socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 3 || sys_bind(lfd, 8080) != 0
+        || sys_listen(lfd, 1) != 0) {
         check(0, "listen");
         sys_exit(1);
     }
-    if (sys_tcpaccept(&out) != 0) {
+    long cfd = sys_accept(lfd, &out);
+    if (cfd < 3) {
         check(0, "accept");
         sys_exit(1);
     }
     puts_u("wintest: accepted\r\n");
 
-    r = sys_tcpsrv_recv(buf, 1);
+    r = sys_read(cfd, buf, 1);
     check(r == 1 && verify(0, 1), "first byte");
     total = 1;
 
     spin(60000000UL);
 
-    r = sys_tcpsrv_recv(buf, 512);
+    r = sys_read(cfd, buf, 512);
     check(r == 512 && verify(total, r), "held read 512");
     if (r > 0)
         total += r;
@@ -83,7 +88,7 @@ void _start(void)
     spin(150000000UL);
 
     while (total < 2561) {
-        r = sys_tcpsrv_recv(buf, 2048);
+        r = sys_read(cfd, buf, 2048);
         if (r <= 0)
             break;
         if (!verify(total, r)) {
@@ -94,9 +99,18 @@ void _start(void)
     }
     check(total == 2561, "received 2561 bytes");
 
-    if (sys_tcpsrv_send("WIN-OK", 6) != 6)
-        check(0, "reply");
-    sys_tcpsrv_close();
+    {
+        long off = 0;
+        while (off < 6) {
+            long w = sys_write(cfd, "WIN-OK" + off, 6 - off);
+            if (w < 0) break;
+            off += w;
+        }
+        if (off != 6)
+            check(0, "reply");
+    }
+    sys_close(cfd);
+    sys_close(lfd);
 
     if (fails == 0)
         puts_u("wintest: ALL PASS\r\n");

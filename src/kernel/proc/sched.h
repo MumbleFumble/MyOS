@@ -89,6 +89,10 @@ struct task {
                                  * spawn; 0 = no group (kernel tasks only) */
     int32_t       exit_code;    /* exit status, valid when state == TASK_DEAD */
     uint32_t      wait_pid;     /* pid we are waiting on (0 = any child), TASK_WAITING only */
+    uint32_t      in_teardown;  /* 1 while fd_teardown_task runs for
+                                 * this (dying) task: backend closes
+                                 * can tell death teardown apart from
+                                 * an explicit close (Phase 20 inc.9) */
     /* Open file descriptor table: slots point at shared
      * descriptions (fd.h); NULL = free. fd_pinned bit i set
      * means close() on fd i fails (the fresh console fds). */

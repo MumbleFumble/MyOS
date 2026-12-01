@@ -110,14 +110,19 @@ void _start(long argc, char **argv)
            sys_tcpecho(good_ip, 80, (struct tcpecho_args *)UPTR), -1);
     expect("tcpecho-retired-nested",
            sys_tcpecho(good_ip, 80, &bad_data_args), -1);
-    expect("tcpaccept-kernel",
-           sys_tcpaccept((struct tcpaccept_out *)KPTR), EFAULT);
-    expect("tcpaccept-unmapped",
-           sys_tcpaccept((struct tcpaccept_out *)UPTR), EFAULT);
-    expect("tcpsrv-send-kernel", sys_tcpsrv_send(KPTR, 4), EFAULT);
-    expect("tcpsrv-send-unmapped", sys_tcpsrv_send(UPTR, 4), EFAULT);
-    expect("tcpsrv-recv-kernel", sys_tcpsrv_recv(KPTR, 16), EFAULT);
-    expect("tcpsrv-recv-unmapped", sys_tcpsrv_recv(UPTR, 16), EFAULT);
+    /* Phase 20 inc.9: SYS_TCPLISTEN / SYS_TCPACCEPT /
+     * SYS_TCPSRV_CLOSE / SYS_TCPSRV_SEND /
+     * SYS_TCPSRV_RECV are RETIRED to ENOSYS. Good
+     * arguments refuse exactly as bad ones (-1
+     * everywhere, never EFAULT). */
+    expect("tcplisten-retired", sys_tcplisten(5001), -1);
+    expect("tcpaccept-retired-good",
+           sys_tcpaccept((struct tcpaccept_out *)databuf), -1);
+    expect("tcpaccept-retired-kernel",
+           sys_tcpaccept((struct tcpaccept_out *)KPTR), -1);
+    expect("tcpsrv-close-retired", sys_tcpsrv_close(), -1);
+    expect("tcpsrv-send-retired", sys_tcpsrv_send(databuf, 4), -1);
+    expect("tcpsrv-recv-retired", sys_tcpsrv_recv(databuf, 16), -1);
 
     /* SYS_UDPSEND / SYS_UDPRECV are RETIRED
      * (Phase 20 inc.7): every call returns the
@@ -221,6 +226,37 @@ void _start(long argc, char **argv)
     expect("stream-write-unconnected", sys_write(tfd, "x", 1), -1);
     expect("stream-read-unconnected", sys_read(tfd, databuf, 4), -1);
     if (tfd >= 3) sys_close(tfd);
+
+    /* SYS_LISTEN / SYS_ACCEPT (Phase 20 inc.9),
+     * EFAULT-safe from birth: every refusal happens
+     * before any slot is claimed or state changes,
+     * so the netstat-quiet section covers them. A
+     * refused accept allocates no slot; a refused
+     * listen changes no state. */
+    long tsfd = sys_socket(AF_INET, SOCK_STREAM, 0);
+    if (tsfd >= 3) puts_u("netbad: ok listen-open\r\n");
+    else { puts_u("netbad: FAIL listen-open\r\n"); fails++; }
+    expect("listen-badfd", sys_listen(99, 1), -1);
+    expect("listen-notstream", sys_listen(1, 1), -1);
+    expect("listen-unbound", sys_listen(tsfd, 1), -1);
+    expect("bind-zero", sys_bind(tsfd, 0), -1);
+    if (sys_bind(tsfd, 19999) == 0) puts_u("netbad: ok bind-ok\r\n");
+    else { puts_u("netbad: FAIL bind-ok\r\n"); fails++; }
+    expect("bind-again", sys_bind(tsfd, 19998), -1);
+    expect("accept-notlistener", sys_accept(tsfd, 0), -1);
+    if (sys_listen(tsfd, 2) == 0) puts_u("netbad: ok listen-ok\r\n");
+    else { puts_u("netbad: FAIL listen-ok\r\n"); fails++; }
+    expect("listen-again", sys_listen(tsfd, 2), -1);
+    expect("accept-out-kernel",
+           sys_accept(tsfd, (struct tcpaccept_out *)KPTR), EFAULT);
+    expect("accept-out-unmapped",
+           sys_accept(tsfd, (struct tcpaccept_out *)UPTR), EFAULT);
+    long tnfd = sys_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (tnfd >= 3 && sys_bind(tnfd, 19998) == 0 && sys_listen(tnfd, 1) == 0)
+        expect("accept-nonblock-empty", sys_accept(tnfd, 0), -2);
+    else { puts_u("netbad: FAIL accept-nonblock-empty\r\n"); fails++; }
+    if (tnfd >= 3) sys_close(tnfd);
+    if (tsfd >= 3) sys_close(tsfd);
 
     /* SYS_DNSQUERY (Phase 19 inc.5), EFAULT-safe
      * from birth: bad name, args and nested out
