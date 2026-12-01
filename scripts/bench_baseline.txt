@@ -1,0 +1,15 @@
+MyOS benchmark baseline (opt-002) - committed as data before any optimisation
+head=c299acb qemu=-m 256 TCG, framed socket backend, solo runs=5
+disk seed: fresh mkfs image bench_seed.img sha256=9a557f1d9ed1c93559311b3d0604e42d9c178f20173d98878659667371fbdac9 (copy of build/disk.img at the harness commit; fresh scratch copy per run)
+median of 5 runs; spread = max - min
+
+boot_to_shell_s median=4.054 spread=0.110 n=5  # host wall, QEMU launch -> 'MyOS shell' in serial
+syscall_ticks_per_10k median=0.891 spread=0.062 n=5  # guest PIT ticks per 10000 sys_getpid (telemetry total_ticks)
+pipe_bytes_per_s median=49414144.000 spread=3276800.000 n=5  # guest ticks at 100 Hz nominal, 64 KB reps in 1 KB chunks
+fs_wall_s median=14.425 spread=0.989 n=5  # host wall, BENCH fs begin -> result; 50 create/write/sync ops x 4096 B over 10 names (DISKFS_MAX_FILES=64, ~45 system files aboard), sys_bcache_sync per op (no fsync syscall in tree)
+udp_bytes_per_s median=20665993.946 spread=7400267.486 n=5  # host-measured at peer, guest<->peer 192.168.77.1 framed backend (no guest loopback iface); 2000 x 1024 B datagrams
+tcp_bytes_per_s median=10281.286 spread=0.363 n=5  # host-measured at peer, guest<->peer 192.168.77.1 framed backend; 262144 B stream (span dominated by the guest stream writer 10-tick wait slices: 256 segments x ~0.1 s)
+iso_bytes value=5314560  # stat build/myos.iso
+disk_img_bytes value=16777216  # stat build/disk.img
+
+icount note: one extra boot with -icount 5 completed; bench pid gave ticks_per_10k=2.641 vs non-icount median=0.891. PIT ticks under -icount advance with virtual (instruction-counted) time, not host wall time, so guest tick metrics under -icount are NOT comparable to the wall-clock baseline; the harness protocol is non-icount median-of-5. Host wall timings never use -icount.
