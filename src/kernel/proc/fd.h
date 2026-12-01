@@ -29,7 +29,9 @@ struct task;
 #define FILE_STATIC 0x1u   /* static shared description (console) */
 #define FILE_PIPE_R 0x2u   /* pipe read-end description */
 #define FILE_PIPE_W 0x4u   /* pipe write-end description */
-#define FILE_SOCKET 0x8u   /* UDP socket description (Phase 20 inc.7) */
+#define FILE_SOCKET 0x8u   /* socket description (Phase 20 inc.7) */
+#define FILE_STREAM 0x10u  /* the socket is a TCP stream socket
+                            * (Phase 20 inc.8); clear = datagram */
 
 /* Would-block sentinel for non-blocking pipe I/O (Phase 14
  * inc.3): distinct from -1 (error) and 0 (EOF) so a caller

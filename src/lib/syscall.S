@@ -388,6 +388,13 @@ sys_recvfrom:
     int  0x80
     ret
 
+/* long sys_connect(long fd, const unsigned char *ip, struct connect_args *args) */
+.global sys_connect
+sys_connect:
+    mov  rax, 60        /* SYS_CONNECT */
+    int  0x80
+    ret
+
 /* long sys_dnsquery(const char *name, const unsigned char *server,
  *                   struct dnsquery_args *args) */
 .global sys_dnsquery

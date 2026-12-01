@@ -97,18 +97,19 @@ void _start(long argc, char **argv)
     expect("nslookup-out-unmapped",
            sys_nslookup("example.com", good_srv, (unsigned char *)UPTR),
            EFAULT);
-    expect("tcpecho-ip-kernel",
-           sys_tcpecho((const unsigned char *)KPTR, 80, &good_args), EFAULT);
-    expect("tcpecho-args-kernel",
-           sys_tcpecho(good_ip, 80, (struct tcpecho_args *)KPTR), EFAULT);
-    expect("tcpecho-args-unmapped",
-           sys_tcpecho(good_ip, 80, (struct tcpecho_args *)UPTR), EFAULT);
-    expect("tcpecho-data-kernel",
-           sys_tcpecho(good_ip, 80, &bad_data_args), EFAULT);
-    expect("tcpecho-out-kernel",
-           sys_tcpecho(good_ip, 80, &bad_out_args), EFAULT);
-    expect("tcpecho-out-unmapped",
-           sys_tcpecho(good_ip, 80, &bad_outu_args), EFAULT);
+    /* Phase 20 inc.8: SYS_TCPECHO is RETIRED to
+     * ENOSYS. Good arguments refuse exactly as
+     * bad ones (-1 everywhere, never EFAULT):
+     * the refusal is the retirement, not
+     * validation. */
+    expect("tcpecho-retired-good",
+           sys_tcpecho(good_ip, 80, &good_args), -1);
+    expect("tcpecho-retired-ip",
+           sys_tcpecho((const unsigned char *)KPTR, 80, &good_args), -1);
+    expect("tcpecho-retired-args",
+           sys_tcpecho(good_ip, 80, (struct tcpecho_args *)UPTR), -1);
+    expect("tcpecho-retired-nested",
+           sys_tcpecho(good_ip, 80, &bad_data_args), -1);
     expect("tcpaccept-kernel",
            sys_tcpaccept((struct tcpaccept_out *)KPTR), EFAULT);
     expect("tcpaccept-unmapped",
@@ -190,6 +191,36 @@ void _start(long argc, char **argv)
     expect("close-releases-port",
            (sys_close(sfd) == 0 && sys_bind(sfd2, 40010) == 0) ? 0 : -1, 0);
     sys_close(sfd2);
+
+    /* SYS_CONNECT + stream fds (Phase 20 inc.8),
+     * EFAULT-safe from birth: every refusal below
+     * happens before any route lookup, ARP or SYN,
+     * so the netstat-quiet section at the end
+     * covers them, and the stream fd stays
+     * unconnected throughout (its read/write
+     * refuse with -1). */
+    long tfd = sys_socket(AF_INET, SOCK_STREAM, 0);
+    if (tfd >= 3) puts_u("netbad: ok stream-open\r\n");
+    else { puts_u("netbad: FAIL stream-open\r\n"); fails++; }
+    struct connect_args good_ca;
+    good_ca.port = 9999;
+    struct connect_args zero_ca;
+    zero_ca.port = 0;
+    expect("connect-badfd", sys_connect(99, good_ip, &good_ca), -1);
+    expect("connect-notstream", sys_connect(1, good_ip, &good_ca), -1);
+    expect("connect-ip-kernel",
+           sys_connect(tfd, (const unsigned char *)KPTR, &good_ca),
+           EFAULT);
+    expect("connect-args-kernel",
+           sys_connect(tfd, good_ip, (struct connect_args *)KPTR),
+           EFAULT);
+    expect("connect-args-unmapped",
+           sys_connect(tfd, good_ip, (struct connect_args *)UPTR),
+           EFAULT);
+    expect("connect-zero-port", sys_connect(tfd, good_ip, &zero_ca), -1);
+    expect("stream-write-unconnected", sys_write(tfd, "x", 1), -1);
+    expect("stream-read-unconnected", sys_read(tfd, databuf, 4), -1);
+    if (tfd >= 3) sys_close(tfd);
 
     /* SYS_DNSQUERY (Phase 19 inc.5), EFAULT-safe
      * from birth: bad name, args and nested out

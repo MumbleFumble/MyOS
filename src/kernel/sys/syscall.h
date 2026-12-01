@@ -102,12 +102,19 @@
                               * -2 E_WOULDBLOCK on a non-blocking
                               * socket's empty queue, EFAULT on a
                               * bad pointer (Phase 20 inc.7) */
+#define SYS_CONNECT 60       /* connect(fd, ip, args) -> 0 on an
+                              * established stream connection, -1 on
+                              * failure, -2 when a non-blocking
+                              * description's handshake is still in
+                              * flight, EFAULT on a bad pointer
+                              * (Phase 20 inc.8) */
 
 /* Socket constants (Phase 20 inc.7), mirrored in
  * src/lib/syscall.h. SOCK_NONBLOCK is a bit in the
  * type argument: it sets O_NONBLOCK on the open
  * file description at creation. */
 #define AF_INET      2
+#define SOCK_STREAM  1
 #define SOCK_DGRAM   2
 #define SOCK_NONBLOCK 0x800
 
@@ -121,6 +128,9 @@ struct recvfrom_args {
     unsigned int cap;
     unsigned char src_ip[4];
     unsigned short src_port;
+};
+struct connect_args {
+    unsigned short port;
 };
 #define SYS_DFPROBE 54       /* dfprobe(): deliberate double
                               * fault for the #DF/IST proof;

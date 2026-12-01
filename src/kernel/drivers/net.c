@@ -1278,8 +1278,9 @@ void net_input(const uint8_t *f, uint16_t len)
 
 /* ---- TCP (Phase 9 inc.2; connection table Phase 12 inc.1) ----
  * Per-connection state lives in a fixed table of TCP_MAX_CONN
- * slots; the client path (SYS_TCPECHO) allocates one slot and is
- * remembered as tcp_cur. Segment input demuxes by 4-tuple across
+ * slots; a client connection (Phase 20 inc.8: a socket fd's
+ * connection) allocates one slot, as does the passive side.
+ * Segment input demuxes by 4-tuple across
  * the table. In-order delivery only (out-of-order segments get a
  * duplicate ACK and are dropped), one unacked data segment with
  * timer-driven retransmit driven by the blocking syscall's wait
@@ -1317,6 +1318,12 @@ struct tcp_conn {
     uint32_t fin_seq;
     int fin_queued, peer_fin, error;
     int is_server;   /* slot belongs to the passive (listen) side */
+    int fd_owned;    /* slot owned by a FILE_SOCKET description
+                      * (Phase 20 inc.8): allocation (client connect
+                      * and the passive-open claim) skips owned slots
+                      * even when CLOSED, so a reset husk's error
+                      * state stays readable by its fd until close;
+                      * cleared only by the owner's close/abort */
     /* Retransmission timing (Phase 15 inc.2): Jacobson/Karels
      * estimator in ticks (x1024 fixed point), the effective RTO
      * with backoff applied, and per-item send clocks. tx_time /
@@ -1358,7 +1365,6 @@ struct tcp_conn {
 static struct tcp_conn tcp_conns[TCP_MAX_CONN];
 /* The client connection in use by SYS_TCPECHO, or NULL. Slots in
  * state TCP_CLOSED are free. */
-static struct tcp_conn *tcp_cur;
 
 static void tcp_slot_free(struct tcp_conn *c);
 static void tcp_re_clear(struct tcp_conn *c);
@@ -1704,28 +1710,28 @@ static uint32_t tcp_isn(const uint8_t rip[4], uint16_t lport,
     return (uint32_t)(timer_tsc() >> 12) + (uint32_t)f;
 }
 
-void net_tcp_reset(void)
-{
-    struct tcp_conn *c = tcp_cur ? tcp_cur : &tcp_conns[0];
-    tcp_cur = c;
-    c->state = TCP_CLOSED;
-    c->rx_len = 0;
-    c->tx_len = 0;
-    c->fin_queued = 0;
-    c->peer_fin = 0;
-    c->error = 0;
-    c->is_server = 0;
-    tcp_re_clear(c);
-}
-
-int net_tcp_connect(const uint8_t ip[4], const uint8_t mac[6], uint16_t port)
+/* TCP client connections for socket fds (Phase 20
+ * inc.8): the bespoke path's single global tcp_cur
+ * is gone. A client connection is an ordinary
+ * tcp_conns[] slot owned by its FILE_SOCKET
+ * description (fd_owned), allocated and freed
+ * through the indexed surface below; tcp_input
+ * already demuxed by 4-tuple across the whole
+ * table, so no input change was needed. */
+int net_tcp_connect_idx(const uint8_t ip[4], const uint8_t mac[6],
+                        uint16_t port)
 {
     struct tcp_conn *c = 0;
+    int idx = -1;
     for (int i = 0; i < TCP_MAX_CONN; i++)
-        if (tcp_conns[i].state == TCP_CLOSED) { c = &tcp_conns[i]; break; }
+        if (tcp_conns[i].state == TCP_CLOSED && !tcp_conns[i].fd_owned) {
+            c = &tcp_conns[i];
+            idx = i;
+            break;
+        }
     if (!c)
         return -1;
-    tcp_cur = c;
+    c->fd_owned = 1;
     ip_copy(c->peer_ip, ip);
     mac_copy(c->peer_mac, mac);
     c->peer_port = port;
@@ -1745,11 +1751,27 @@ int net_tcp_connect(const uint8_t ip[4], const uint8_t mac[6], uint16_t port)
     tcp_send_seg(c, TCP_F_SYN, 0, 0);
     c->tx_time = (uint32_t)timer_ticks();
     c->snd_nxt++;   /* SYN consumes a sequence number */
-    return 0;
+    return idx;
 }
 
-int net_tcp_state(void) { return tcp_cur ? tcp_cur->state : TCP_CLOSED; }
-int net_tcp_error(void) { return tcp_cur ? tcp_cur->error : 0; }
+static struct tcp_conn *tcp_conn_idx(int idx)
+{
+    if (idx < 0 || idx >= TCP_MAX_CONN || !tcp_conns[idx].fd_owned)
+        return 0;
+    return &tcp_conns[idx];
+}
+
+int net_tcp_conn_state_idx(int idx)
+{
+    struct tcp_conn *c = tcp_conn_idx(idx);
+    return c ? c->state : TCP_CLOSED;
+}
+
+int net_tcp_conn_error_idx(int idx)
+{
+    struct tcp_conn *c = tcp_conn_idx(idx);
+    return c ? c->error : 1;
+}
 
 /* Per-connection data surface (Phase 12 inc.3, generalised from
  * the client-only versions; the factoring, the can_send gate and
@@ -1766,8 +1788,17 @@ static int tcp_conn_eof(const struct tcp_conn *c)
     return c->peer_fin && c->rx_len == 0;
 }
 
-int net_tcp_acked(void) { return !tcp_cur || tcp_conn_acked(tcp_cur); }
-int net_tcp_eof(void) { return tcp_cur && tcp_conn_eof(tcp_cur); }
+int net_tcp_conn_acked_idx(int idx)
+{
+    struct tcp_conn *c = tcp_conn_idx(idx);
+    return c ? tcp_conn_acked(c) : 1;
+}
+
+int net_tcp_conn_eof_idx(int idx)
+{
+    struct tcp_conn *c = tcp_conn_idx(idx);
+    return c ? tcp_conn_eof(c) : 1;
+}
 
 /* Server-side send gate: ESTABLISHED, or CLOSE_WAIT (the peer's
  * FIN is in but our direction is still open, so data that arrived
@@ -1941,18 +1972,28 @@ static int tcp_conn_recv(struct tcp_conn *c, uint8_t *out, uint32_t cap)
     return (int)n;
 }
 
-int net_tcp_send(const uint8_t *data, uint32_t len)
+/* Returns the bytes queued (at most one segment:
+ * len is clamped to the tx slot capacity), -2 when
+ * the tx slot is busy (would block), -1 on a hard
+ * error (not established, or the error flag set). */
+int net_tcp_conn_send_idx(int idx, const uint8_t *data, uint32_t len)
 {
-    struct tcp_conn *c = tcp_cur;
-    if (!c || c->state != TCP_ESTABLISHED || c->tx_len > 0 || len > TCP_TX_CAP)
+    struct tcp_conn *c = tcp_conn_idx(idx);
+    if (!c || c->error)
         return -1;
+    if (c->state != TCP_ESTABLISHED)
+        return -1;
+    if (c->tx_len > 0)
+        return -2;
+    if (len > TCP_TX_CAP)
+        len = TCP_TX_CAP;
     tcp_conn_queue_tx(c, data, len);
-    return 0;
+    return (int)len;
 }
 
-int net_tcp_recv(uint8_t *out, uint32_t cap)
+int net_tcp_conn_recv_idx(int idx, uint8_t *out, uint32_t cap)
 {
-    struct tcp_conn *c = tcp_cur;
+    struct tcp_conn *c = tcp_conn_idx(idx);
     if (!c)
         return 0;
     return tcp_conn_recv(c, out, cap);
@@ -1987,10 +2028,37 @@ static void tcp_slot_free(struct tcp_conn *c)
     tcp_re_clear(c);
 }
 
-void net_tcp_close(void)
+/* Description close (Phase 20 inc.8): FIN on last
+ * close for a live connection (tcp_close_conn),
+ * immediate free for a husk or an aborted
+ * handshake; ownership always ends here. A slot
+ * left in FIN_WAIT is governed by its state
+ * machine from here on: allocation only takes
+ * CLOSED slots, and tcp_input frees it when the
+ * FIN exchange completes. */
+void net_tcp_conn_close_idx(int idx)
 {
-    if (tcp_cur)
-        tcp_close_conn(tcp_cur);
+    struct tcp_conn *c = tcp_conn_idx(idx);
+    if (!c)
+        return;
+    if (c->state == TCP_ESTABLISHED || c->state == TCP_CLOSE_WAIT)
+        tcp_close_conn(c);
+    else if (c->state != TCP_FIN_WAIT && c->state != TCP_LAST_ACK)
+        tcp_slot_free(c);
+    c->fd_owned = 0;
+}
+
+/* A failed connect: free the slot outright and
+ * end ownership; the description stays open and
+ * unconnected, so a later connect can retry. */
+void net_tcp_conn_abort_idx(int idx)
+{
+    struct tcp_conn *c = tcp_conn_idx(idx);
+    if (!c)
+        return;
+    if (c->state != TCP_FIN_WAIT && c->state != TCP_LAST_ACK)
+        tcp_slot_free(c);
+    c->fd_owned = 0;
 }
 
 /* Retransmit whatever is unacked once its item clock reaches
@@ -2033,7 +2101,14 @@ static void tcp_conn_retransmit(struct tcp_conn *c)
 
 void net_tcp_retransmit(void)
 {
-    tcp_conn_retransmit(tcp_cur);
+    /* Phase 20 inc.8: every client slot (server
+     * connections keep their driver in
+     * net_tcp_server_tick). */
+    for (int i = 0; i < TCP_MAX_CONN; i++) {
+        struct tcp_conn *c = &tcp_conns[i];
+        if (!c->is_server && c->state != TCP_CLOSED)
+            tcp_conn_retransmit(c);
+    }
 }
 
 /* ---- TCP server side (Phase 12 inc.2): listen + accept ----
@@ -2069,12 +2144,13 @@ void net_tcp_unlisten(void)
 }
 
 /* The accepted server connection (handshake done or closing), or
- * NULL. The client connection (tcp_cur) is never reported here. */
+ * NULL. Client connections (is_server == 0) are never reported
+ * here. */
 static struct tcp_conn *tcp_accepted_conn(void)
 {
     for (int i = 0; i < TCP_MAX_CONN; i++) {
         struct tcp_conn *c = &tcp_conns[i];
-        if (c->is_server && c != tcp_cur
+        if (c->is_server
             && (c->state == TCP_ESTABLISHED || c->state == TCP_CLOSE_WAIT
                 || c->state == TCP_FIN_WAIT || c->state == TCP_LAST_ACK))
             return c;
@@ -2163,7 +2239,7 @@ void net_tcp_server_tick(void)
     uint32_t now = (uint32_t)timer_ticks();
     for (int i = 0; i < TCP_MAX_CONN; i++) {
         struct tcp_conn *c = &tcp_conns[i];
-        if (!c->is_server || c == tcp_cur)
+        if (!c->is_server)
             continue;
         if (c->state == TCP_SYN_RCVD) {
             if (now - c->tx_time < tcp_rto(c))
@@ -2239,7 +2315,8 @@ static void tcp_input(const uint8_t *f, uint16_t len, uint16_t ip_total)
                 if (tcp_conns[i].state == TCP_LISTEN
                     && tcp_conns[i].local_port == dport)
                     lst = &tcp_conns[i];
-                if (!ns && tcp_conns[i].state == TCP_CLOSED)
+                if (!ns && tcp_conns[i].state == TCP_CLOSED
+                    && !tcp_conns[i].fd_owned)
                     ns = &tcp_conns[i];
             }
             if (lst) {
@@ -2493,11 +2570,11 @@ static void tcp_input(const uint8_t *f, uint16_t len, uint16_t ip_total)
 }
 
 /* Phase 20 inc.6: does any connection have timer
- * work a retransmit driver could act on? tcp_cur
- * points into tcp_conns[], so one table scan
- * covers the client and the server slots. LISTEN
- * has no timer work (its SYN_RCVD children are
- * separate slots). */
+ * work a retransmit driver could act on? Client
+ * and server connections are all ordinary table
+ * slots, so one scan covers both. LISTEN has no
+ * timer work (its SYN_RCVD children are separate
+ * slots). */
 static int tcp_any_active(void)
 {
     for (int i = 0; i < TCP_MAX_CONN; i++)

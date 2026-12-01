@@ -86,16 +86,24 @@ void net_dns_server(uint8_t out[4]);    /* from DHCP, else 0.0.0.0 */
 enum { NET_TCP_CLOSED = 0, NET_TCP_SYN_SENT, NET_TCP_ESTABLISHED,
        NET_TCP_FIN_WAIT, NET_TCP_CLOSE_WAIT, NET_TCP_LAST_ACK,
        NET_TCP_LISTEN, NET_TCP_SYN_RCVD };
-void net_tcp_reset(void);
-int  net_tcp_connect(const uint8_t ip[4], const uint8_t mac[6],
-                     uint16_t port);
-int  net_tcp_state(void);
-int  net_tcp_error(void);
-int  net_tcp_acked(void);
-int  net_tcp_eof(void);
-int  net_tcp_send(const uint8_t *data, uint32_t len);
-int  net_tcp_recv(uint8_t *out, uint32_t cap);
-void net_tcp_close(void);
+/* TCP client connections for socket fds (Phase 20
+ * inc.8, replacing the bespoke tcp_cur surface):
+ * net_tcp_connect_idx claims a free, unowned slot,
+ * sends the SYN and returns the slot index (-1
+ * when the table is full); the indexed accessors
+ * serve the owning description only (a slot whose
+ * fd_owned flag is clear answers as closed). */
+int  net_tcp_connect_idx(const uint8_t ip[4], const uint8_t mac[6],
+                         uint16_t port);
+int  net_tcp_conn_state_idx(int idx);
+int  net_tcp_conn_error_idx(int idx);
+int  net_tcp_conn_acked_idx(int idx);
+int  net_tcp_conn_eof_idx(int idx);
+int  net_tcp_conn_send_idx(int idx, const uint8_t *data,
+                           uint32_t len);
+int  net_tcp_conn_recv_idx(int idx, uint8_t *out, uint32_t cap);
+void net_tcp_conn_close_idx(int idx);
+void net_tcp_conn_abort_idx(int idx);
 void net_tcp_retransmit(void);
 int  net_tcp_listen(uint16_t port);
 void net_tcp_unlisten(void);

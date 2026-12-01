@@ -1434,18 +1434,6 @@ static int64_t sys_dnsquery(uint64_t name_va, uint64_t server_va,
     return -6;
 }
 
-/* SYS_TCPECHO (Phase 9): one TCP exchange. Connects to ip:port,
- * sends args->data, collects the reply into args->out until the
- * peer closes or the buffer fills, then closes. Returns the
- * byte count or -1. All waits block in 100 ms slices and drive
- * the TCP retransmit timer. */
-struct tcpecho_args {
-    const char *data;
-    unsigned int len;
-    unsigned int cap;
-    char *out;
-};
-
 struct tcpaccept_out {
     uint8_t ip[4];
     uint16_t port;
@@ -1564,79 +1552,6 @@ static int64_t sys_tcpsrv_recv(uint64_t out_va, uint64_t cap)
     return 0;
 }
 
-static int64_t sys_tcpecho(uint64_t ip_va, uint64_t port,
-                           uint64_t args_va)
-{
-    /* Every user range is copied in or validated
-     * BEFORE any network action (Phase 19 inc.2),
-     * level by level: the ip bytes and the args
-     * struct via copy_from_user, then the struct's
-     * nested data range copied into the kernel send
-     * buffer, then the nested out range validated
-     * for the full cap. A bad pointer at any level
-     * is EFAULT and no ARP, SYN or data frame is
-     * emitted for the refused call. */
-    uint8_t ip[4];
-    if (copy_from_user(ip, ip_va, 4)) return EFAULT;
-    struct tcpecho_args a;
-    if (copy_from_user(&a, args_va, sizeof(a))) return EFAULT;
-    if (!a.data || !a.out || a.len == 0 || a.len > 1024
-        || a.cap == 0 || a.cap > 8192)
-        return -1;
-    static uint8_t kbuf[1024];
-    if (copy_from_user(kbuf, (uint64_t)a.data, a.len))
-        return EFAULT;
-    if (!user_range_ok((uint64_t)a.out, a.cap, 1))
-        return EFAULT;
-    uint8_t hop[4];
-    net_route_ip(ip, hop);
-    uint8_t mac[6];
-    if (!resolve_mac(hop, mac)) return -1;
-    net_tcp_reset();
-    if (net_tcp_connect(ip, mac, (uint16_t)port) != 0) return -1;
-    int i;
-    for (i = 0; i < 50; i++) {
-        if (net_tcp_state() == NET_TCP_ESTABLISHED) break;
-        if (net_tcp_error()) { net_tcp_reset(); return -1; }
-        sched_block_current((uint64_t)timer_ticks() + 10);
-    }
-    if (net_tcp_state() != NET_TCP_ESTABLISHED) {
-        net_tcp_reset();
-        return -1;
-    }
-    if (net_tcp_send(kbuf, a.len) != 0) {
-        net_tcp_reset();
-        return -1;
-    }
-    for (i = 0; i < 50; i++) {
-        if (net_tcp_acked()) break;
-        if (net_tcp_error()) break;
-        sched_block_current((uint64_t)timer_ticks() + 10);
-    }
-    /* The reply is collected into a kernel staging
-     * buffer and copied out once, at the end (the
-     * out range was validated before connecting). */
-    static uint8_t rbuf[8192];
-    unsigned int total = 0;
-    for (i = 0; i < 100 && total < a.cap; i++) {
-        int n = net_tcp_recv(rbuf + total, a.cap - total);
-        if (n > 0) total += (unsigned int)n;
-        if (net_tcp_eof()) break;
-        if (net_tcp_error()) break;
-        sched_block_current((uint64_t)timer_ticks() + 10);
-    }
-    net_tcp_close();
-    for (i = 0; i < 20; i++) {
-        if (net_tcp_state() == NET_TCP_CLOSED) break;
-        sched_block_current((uint64_t)timer_ticks() + 5);
-    }
-    int err = net_tcp_error();
-    net_tcp_reset();
-    if (err && total == 0) return -1;
-    if (total > 0 && copy_to_user((uint64_t)a.out, rbuf, total))
-        return EFAULT;
-    return (int64_t)total;
-}
 
 /* UDP socket fds (Phase 20 inc.7): SYS_SOCKET /
  * SYS_BIND / SYS_SENDTO / SYS_RECVFROM. A socket is
@@ -1663,26 +1578,147 @@ static const struct fd_ops socket_ops = {
     .read = 0, .write = 0, .close = sock_desc_close
 };
 
+/* TCP stream sockets (Phase 20 inc.8): the fd ops
+ * below run in the syscall path over the inc.5
+ * staging seam (their buf is the caller's kernel
+ * stage buffer, never a user pointer), and they
+ * implement the round-3 blocking rule themselves:
+ * on an empty receive queue / a busy tx slot a
+ * blocking description sleeps in 10-tick slices
+ * and retries (the inc.6 RX loop drives input
+ * and retransmits meanwhile), while a NONBLOCK
+ * description gets E_WOULDBLOCK at once. Read
+ * returns buffered data first, then -1 on the
+ * connection error flag (a reset), then 0 (EOF)
+ * once the peer's FIN has drained. Write returns
+ * the bytes queued (at most one segment; the
+ * staging seam's short-transfer rule lets the
+ * caller stream the rest), and -1 on a reset or
+ * unconnected socket: there is no SIGPIPE
+ * machinery in the tree to raise, so the write
+ * simply fails, the same -1 the bespoke path
+ * used. Close sends FIN (net_tcp_conn_close_idx)
+ * at the last alias via desc_put, as the fd
+ * model requires. */
+static int64_t tcp_op_read(struct file *f, uint8_t *buf, uint64_t count)
+{
+    if (count == 0) return 0;
+    for (;;) {
+        if (f->sock < 0) return -1;
+        int n = net_tcp_conn_recv_idx(f->sock, buf, (uint32_t)count);
+        if (n > 0) return n;
+        if (net_tcp_conn_error_idx(f->sock)) return -1;
+        if (net_tcp_conn_eof_idx(f->sock)) return 0;
+        if (f->nonblock) return E_WOULDBLOCK;
+        sched_block_current((uint64_t)timer_ticks() + 10);
+    }
+}
+
+static int64_t tcp_op_write(struct file *f, const uint8_t *buf,
+                            uint64_t count)
+{
+    if (count == 0) return 0;
+    for (;;) {
+        if (f->sock < 0) return -1;
+        int n = net_tcp_conn_send_idx(f->sock, buf, (uint32_t)count);
+        if (n >= 0) return n;
+        if (n != -2) return -1;
+        if (f->nonblock) return E_WOULDBLOCK;
+        sched_block_current((uint64_t)timer_ticks() + 10);
+    }
+}
+
+static int64_t tcp_desc_close(struct file *f)
+{
+    if (f->sock >= 0) net_tcp_conn_close_idx(f->sock);
+    return 0;
+}
+static const struct fd_ops tcp_socket_ops = {
+    .read = tcp_op_read, .write = tcp_op_write, .close = tcp_desc_close
+};
+
+/* SYS_CONNECT: claims a tcp_conns[] slot and
+ * sends the SYN (net_tcp_connect_idx), then, for
+ * a blocking description, sleeps in 10-tick
+ * slices until the connection is ESTABLISHED
+ * (the bespoke connect wait's 50-slice bound) or
+ * the error flag lands. A refused or timed-out
+ * connect aborts the slot and leaves the fd
+ * unconnected, so the caller may retry. A
+ * NONBLOCK description gets the slot attached
+ * and E_WOULDBLOCK while the handshake is in
+ * flight; it completes in the background and
+ * later reads/writes observe it. Table-full is
+ * the tree's plain -1 (no distinct errno exists
+ * in this tree's convention). */
+static int64_t sys_connect(uint64_t fd, uint64_t ip_va, uint64_t args_va)
+{
+    struct file *f = fd_get(fd);
+    if (!f || !(f->flags & FILE_SOCKET) || !(f->flags & FILE_STREAM))
+        return -1;
+    if (f->sock >= 0) return -1;
+    uint8_t ip[4];
+    if (copy_from_user(ip, ip_va, 4)) return EFAULT;
+    struct connect_args a;
+    if (copy_from_user(&a, args_va, sizeof(a))) return EFAULT;
+    if (a.port == 0) return -1;
+    uint8_t hop[4];
+    net_route_ip(ip, hop);
+    uint8_t mac[6];
+    if (!resolve_mac(hop, mac)) return -1;
+    int idx = net_tcp_connect_idx(ip, mac, a.port);
+    if (idx < 0) return -1;
+    if (f->nonblock) {
+        f->sock = idx;
+        return net_tcp_conn_state_idx(idx) == NET_TCP_ESTABLISHED
+               ? 0 : E_WOULDBLOCK;
+    }
+    for (int i = 0; i < 50; i++) {
+        if (net_tcp_conn_state_idx(idx) == NET_TCP_ESTABLISHED) {
+            f->sock = idx;
+            return 0;
+        }
+        if (net_tcp_conn_error_idx(idx)) {
+            net_tcp_conn_abort_idx(idx);
+            return -1;
+        }
+        sched_block_current((uint64_t)timer_ticks() + 10);
+    }
+    net_tcp_conn_abort_idx(idx);
+    return -1;
+}
+
 static int64_t sys_socket(uint64_t domain, uint64_t type,
                           uint64_t protocol)
 {
     if (domain != AF_INET) return -1;
     if (protocol != 0) return -1;
-    if (type & ~(uint64_t)(SOCK_DGRAM | SOCK_NONBLOCK)) return -1;
-    if ((type & SOCK_DGRAM) == 0) return -1;
+    if (type & ~(uint64_t)(SOCK_STREAM | SOCK_DGRAM | SOCK_NONBLOCK))
+        return -1;
+    uint64_t base = type & (SOCK_STREAM | SOCK_DGRAM);
+    if (base != SOCK_STREAM && base != SOCK_DGRAM) return -1;
     struct task *t = sched_current_task();
     int slot = -1;
     for (int fd = 3; fd < MAX_FDS; fd++)
         if (!t->fds[fd]) { slot = fd; break; }
     if (slot < 0) return -1;
-    int id = net_sock_alloc();
-    if (id < 0) return -1;
     struct file *f = desc_grab_raw();
-    if (!f) { net_sock_close(id); return -1; }
-    f->sock = id;
-    f->ops = &socket_ops;
-    f->flags = FILE_SOCKET;
+    if (!f) return -1;
     f->nonblock = (type & SOCK_NONBLOCK) ? 1 : 0;
+    if (base == SOCK_DGRAM) {
+        int id = net_sock_alloc();
+        if (id < 0) { desc_return_raw(f); return -1; }
+        f->sock = id;
+        f->ops = &socket_ops;
+        f->flags = FILE_SOCKET;
+    } else {
+        /* Stream socket: no connection yet (f->sock
+         * -1); SYS_CONNECT claims a tcp_conns[]
+         * slot for it. */
+        f->sock = -1;
+        f->ops = &tcp_socket_ops;
+        f->flags = FILE_SOCKET | FILE_STREAM;
+    }
     t->fds[slot] = f;
     return slot;
 }
@@ -1978,7 +2014,11 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t arg1, uint64_t arg2, uint64_t arg
     case SYS_PING: return sys_ping(arg1, arg2);
     case SYS_DHCP: return sys_dhcp(arg1);
     case SYS_NSLOOKUP: return sys_nslookup(arg1, arg2, arg3);
-    case SYS_TCPECHO: return sys_tcpecho(arg1, arg2, arg3);
+    /* Phase 20 inc.8: SYS_TCPECHO is retired to
+     * ENOSYS (the tree's shape is -1, the dispatch
+     * default); its callers ported to TCP socket
+     * fds in the same step. */
+    case SYS_TCPECHO: return -1;
     case SYS_TCPLISTEN: return sys_tcplisten(arg1);
     case SYS_TCPACCEPT: return sys_tcpaccept(arg1);
     case SYS_TCPSRV_CLOSE: return sys_tcpsrv_close();
@@ -2006,6 +2046,7 @@ int64_t syscall_dispatch(uint64_t nr, uint64_t arg1, uint64_t arg2, uint64_t arg
     case SYS_BIND:    return sys_bind(arg1, arg2);
     case SYS_SENDTO:  return sys_sendto(arg1, arg2, arg3);
     case SYS_RECVFROM: return sys_recvfrom(arg1, arg2);
+    case SYS_CONNECT: return sys_connect(arg1, arg2, arg3);
     case SYS_CLOSE:   return sys_close(arg1);
     case SYS_READDIR: return sys_readdir(arg1, arg2);
     case SYS_TIME:    return sys_time(arg1);

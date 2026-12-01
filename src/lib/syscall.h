@@ -110,11 +110,13 @@ long sys_trywait(long pid);
 #define SYS_BIND 57
 #define SYS_SENDTO 58
 #define SYS_RECVFROM 59
+#define SYS_CONNECT 60
 
 /* Socket constants (Phase 20 inc.7), mirrored in
  * the kernel header. SOCK_NONBLOCK sets O_NONBLOCK
  * on the description at creation. */
 #define AF_INET      2
+#define SOCK_STREAM  1
 #define SOCK_DGRAM   2
 #define SOCK_NONBLOCK 0x800
 void *sys_sbrk(long increment);
@@ -241,6 +243,19 @@ long sys_socket(long domain, long type, long protocol);
 long sys_bind(long fd, long port);
 long sys_sendto(long fd, const unsigned char *ip, struct sendto_args *args);
 long sys_recvfrom(long fd, struct recvfrom_args *args);
+/* Phase 20 inc.8: TCP client socket fds. connect
+ * returns 0 once the connection is established,
+ * -1 on failure (a refused connect frees the
+ * connection slot and leaves the fd unconnected),
+ * -2 on a SOCK_NONBLOCK description whose
+ * handshake is still in flight (the connection
+ * stays attached and completes in the
+ * background). Stream data then moves through
+ * sys_read / sys_write / sys_close on the fd. */
+struct connect_args {
+    unsigned short port;
+};
+long sys_connect(long fd, const unsigned char *ip, struct connect_args *args);
 struct pfweights_out {
     int w[13];
     unsigned int pos;

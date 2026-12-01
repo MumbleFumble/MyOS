@@ -567,7 +567,41 @@ static void cmd_dnsquery(const char *arg)
     if (r < 0) { puts_u("dnsquery: failed\r\n"); return; }
     puts_u(name); puts_u(" = "); puts_u(out); puts_u("\r\n");
 }
-/* tcpecho <ip> <port> <text>: one TCP round trip (Phase 9). */
+/* One TCP exchange over a socket fd (Phase 20
+ * inc.8, replacing the retired SYS_TCPECHO):
+ * connect, send all (write returns short counts),
+ * read until the peer's FIN or the cap fills.
+ * Returns the byte count, or -1 when nothing
+ * arrived and the exchange failed; data already
+ * read wins over a late error, as the bespoke
+ * syscall's close-out did. */
+static long tcp_exchange(const unsigned char *ip, unsigned short port,
+                         const char *data, unsigned int len,
+                         char *out, unsigned int cap)
+{
+    long fd = sys_socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct connect_args ca;
+    ca.port = port;
+    if (sys_connect(fd, ip, &ca) != 0) { sys_close(fd); return -1; }
+    unsigned int sent = 0;
+    while (sent < len) {
+        long w = sys_write(fd, data + sent, len - sent);
+        if (w <= 0) { sys_close(fd); return -1; }
+        sent += (unsigned int)w;
+    }
+    unsigned int total = 0;
+    while (total < cap) {
+        long r = sys_read(fd, out + total, cap - total);
+        if (r < 0) { sys_close(fd); return total > 0 ? (long)total : -1; }
+        if (r == 0) break;
+        total += (unsigned int)r;
+    }
+    sys_close(fd);
+    return (long)total;
+}
+
+/* tcpecho <ip> <port> <text>: one TCP round trip (Phase 9; Phase 20 inc.8: over a socket fd via tcp_exchange). */
 static void cmd_tcplisten(const char *arg)
 {
     char buf[16];
@@ -785,9 +819,7 @@ static void cmd_tcpecho(const char *arg)
     while (p[tlen]) tlen++;
     if (tlen == 0) { puts_u("usage: tcpecho <ip> <port> <text>\r\n"); return; }
     static char out[2048];
-    struct tcpecho_args a;
-    a.data = p; a.len = tlen; a.cap = 2047; a.out = out;
-    long n = sys_tcpecho(ip, (unsigned short)port, &a);
+    long n = tcp_exchange(ip, (unsigned short)port, p, tlen, out, 2047);
     if (n < 0) { puts_u("tcpecho: failed\r\n"); return; }
     out[n] = 0;
     puts_u(out); puts_u("\r\n");
@@ -884,9 +916,7 @@ static void cmd_httpget(const char *arg)
     if (o < 0) { puts_u("httpget: request too long\r\n"); return; }
     req[o] = 0;
     static char out[4096];
-    struct tcpecho_args a;
-    a.data = req; a.len = (unsigned int)o; a.cap = 4095; a.out = out;
-    long n = sys_tcpecho(ip, 80, &a);
+    long n = tcp_exchange(ip, 80, req, (unsigned int)o, out, 4095);
     if (n < 0) { puts_u("httpget: failed\r\n"); return; }
     out[n] = 0;
     puts_u(out);
