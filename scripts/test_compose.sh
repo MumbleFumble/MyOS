@@ -82,6 +82,7 @@ type_word() {
       '-') k="minus" ;;
       '_') k="shift-minus" ;;
       '>') k="shift-dot" ;;
+      '<') k="shift-comma" ;;
       '|') k="shift-backslash" ;;
       '=') k="equal" ;;
       '$') k="shift-4" ;;
@@ -137,6 +138,23 @@ wait_serial "nc: done up=17 down=0" 90 || fail "(b) nc did not finish (serial ta
 $(tail -5 "$SERIAL" 2>/dev/null)
 $(cat "$PLOG" 2>/dev/null)"
 
+type_word "nc.elf 192.168.77.1 10032 < req.txt" || fail "could not type (b literal)"
+for i in $(seq 1 60); do
+  [ "$(grep -a -c "nc: done up=17 down=0" "$SERIAL" 2>/dev/null)" -ge 2 ] && break
+  sleep 1
+done
+[ "$(grep -a -c "nc: done up=17 down=0" "$SERIAL")" -eq 2 ] || fail "(b literal) nc did not finish (serial tail follows)
+$(tail -5 "$SERIAL" 2>/dev/null)
+$(cat "$PLOG" 2>/dev/null)"
+
+type_word "nc.elf 192.168.77.1 10032 < nosuch.txt" || fail "could not type (neg missing)"
+wait_serial "shell: cannot open nosuch.txt" 30 || fail "(neg) missing-file error missing (serial tail follows)
+$(tail -5 "$SERIAL" 2>/dev/null)"
+
+type_word "cat.elf req.txt | nc.elf 192.168.77.1 10032 < req.txt" || fail "could not type (neg stage)"
+wait_serial "shell: input redirection in a pipeline must be on the first stage" 30 || fail "(neg) non-first-stage refusal missing (serial tail follows)
+$(tail -5 "$SERIAL" 2>/dev/null)"
+
 type_word "exec dup2cat.elf 192.168.77.1 10033" || fail "could not type (c)"
 wait_serial "dup2cat: ok 23" 90 || fail "(c) dup2cat did not finish (serial tail follows)
 $(tail -5 "$SERIAL" 2>/dev/null)
@@ -146,6 +164,10 @@ for i in $(seq 1 40); do grep -q "^PEER OK" "$RESULT" 2>/dev/null && break; slee
 grep -q "^PEER OK" "$RESULT" || fail "peer result: $(cat "$RESULT" 2>/dev/null) (peer log follows)
 $(cat "$PLOG" 2>/dev/null)"
 grep -q "GET /x HTTP/1.0" "$RESULT" || fail "peer did not record the GET request line: $(cat "$RESULT")"
+grep -q "^PEER OK http=1 sink=2 dup2=1" "$RESULT" || fail "peer flow counts wrong: $(cat "$RESULT")"
+[ "$(grep -a -c "syn sink" "$PLOG")" -eq 2 ] || fail "sink connections != 2 (a negative connected?)"
+[ "$(grep -a -c "syn http" "$PLOG")" -eq 1 ] || fail "http connections != 1"
+[ "$(grep -a -c "syn dup2" "$PLOG")" -eq 1 ] || fail "dup2 connections != 1"
 
 cleanup
-echo "[test] PASS: ELF tool composition (httpget|wc body counts 2 9 44, nc stdin byte-exact 17, dup2 socket->0/1 echo byte-exact 23; $(cat "$RESULT"))"
+echo "[test] PASS: ELF tool composition (httpget|wc body counts 2 9 44, nc stdin byte-exact 17 pipeline + literal '<', missing-file + non-first-stage '<' refused with no connection, dup2 socket->0/1 echo byte-exact 23; $(cat "$RESULT"))"

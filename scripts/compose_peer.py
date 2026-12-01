@@ -218,7 +218,10 @@ while time.time() < DEADLINE:
             for k in ("http", "sink", "dup2")}
     if done["http"] and done["sink"] and done["dup2"] \
             and sink_ok and dup2_ok and http_req is not None:
-        finish(f"PEER OK http=1 sink=1 dup2=1 req={http_req!r}")
+        nh = sum(1 for f in flows.values() if f.kind == "http")
+        ns = sum(1 for f in flows.values() if f.kind == "sink")
+        nd = sum(1 for f in flows.values() if f.kind == "dup2")
+        finish(f"PEER OK http={nh} sink={ns} dup2={nd} req={http_req!r}")
     time.sleep(0.02)
 fail(f"timeout http_req={http_req!r} sink_ok={sink_ok} "
      f"dup2_ok={dup2_ok} flows={len(flows)}")

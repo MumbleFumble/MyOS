@@ -1039,7 +1039,7 @@ static void cmd_mv(const char *arg)
  * pipeline stages (an argv array per stage, NULL-terminated)
  * plus an optional redirection target. Separators are spaces
  * and tabs (runs collapse; leading/trailing ignored for the
- * token structure). '|' and '>' are operator tokens even when
+ * token structure). '|', '>' and '<' are operator tokens even when
  * adjacent to words. Quoting (Phase 16 inc.4): a ' or "
  * region may open anywhere in a word; inside a region,
  * separators do not split and '|' / '>' are word characters.
@@ -1047,7 +1047,7 @@ static void cmd_mv(const char *arg)
  * happens in expand_str, driven by the same qstep state
  * machine, so the two cannot disagree. A line that ends
  * inside a region is the parse error "unterminated quote".
- * There is no escaping: a backslash is ordinary, and '<',
+ * There is no escaping: a backslash is ordinary, and
  * ';' and '&' are ordinary characters. The
  * grammar follows POSIX placement: the word after '>' is the
  * target and other words stay arguments of their stage.
@@ -1057,6 +1057,7 @@ static void cmd_mv(const char *arg)
 #define TOK_WORD 0
 #define TOK_PIPE 1
 #define TOK_GT   2
+#define TOK_LT   3
 
 #define PARSE_OK          0
 #define PARSE_EMPTY       1   /* no tokens: just re-prompt */
@@ -1072,11 +1073,14 @@ static char       *stg_argv[384];
 static int         stg_argc[128];
 static int         nstages_g;
 static char       *redirect_g;
+static char       *redirect_in_g;
 static const char *parse_err;
 static int         word_toks[256];  /* token index of each stage word */
 static int         nword_toks;
 static int         gt_tok;          /* token index of '>', or -1 */
 static int         gt_stage;        /* stage index holding '>' */
+static int         lt_tok;          /* token index of '<', or -1 */
+static int         lt_stage;        /* stage index holding '<' */
 static int         prompt_nl;
 static int         stdin_pipe;      /* fd 0 wired to a pipe for this dispatch (inc.7) */
 static long        cat_stdin_err;
@@ -1515,9 +1519,11 @@ static int shell_parse(const char *line)
     while (tokbuf[i]) {
         char c = tokbuf[i];
         if (c == ' ' || c == '\t') { i++; continue; }
-        if (c == '|' || c == '>') {
-            tok_kind[ntok_g] = (c == '|') ? TOK_PIPE : TOK_GT;
-            tok_ptr[ntok_g] = (char *)((c == '|') ? "|" : ">");
+        if (c == '|' || c == '>' || c == '<') {
+            tok_kind[ntok_g] = (c == '|') ? TOK_PIPE
+                             : (c == '>') ? TOK_GT : TOK_LT;
+            tok_ptr[ntok_g] = (char *)((c == '|') ? "|"
+                             : (c == '>') ? ">" : "<");
             tok_start[ntok_g] = i;
             ntok_g++; i++; continue;
         }
@@ -1525,7 +1531,8 @@ static int shell_parse(const char *line)
         int qs = 0;
         while (tokbuf[i]) {
             char c = tokbuf[i];
-            if (!qs && (c == ' ' || c == '\t' || c == '|' || c == '>'))
+            if (!qs && (c == ' ' || c == '\t' || c == '|' || c == '>'
+                        || c == '<'))
                 break;
             qstep(&qs, c);
             i++;
@@ -1541,9 +1548,11 @@ static int shell_parse(const char *line)
         tok_start[ntok_g] = st;
         ntok_g++;
         if (!d) break;
-        if (d == '|' || d == '>') {
-            tok_kind[ntok_g] = (d == '|') ? TOK_PIPE : TOK_GT;
-            tok_ptr[ntok_g] = (char *)((d == '|') ? "|" : ">");
+        if (d == '|' || d == '>' || d == '<') {
+            tok_kind[ntok_g] = (d == '|') ? TOK_PIPE
+                             : (d == '>') ? TOK_GT : TOK_LT;
+            tok_ptr[ntok_g] = (char *)((d == '|') ? "|"
+                             : (d == '>') ? ">" : "<");
             tok_start[ntok_g] = i;
             ntok_g++;
         }
@@ -1553,8 +1562,8 @@ static int shell_parse(const char *line)
 
     /* Grammar scan, left to right; the first error wins. */
     int na = 0, nst = 0, argc = 0;
-    redirect_g = 0; parse_err = 0;
-    nword_toks = 0; gt_tok = -1;
+    redirect_g = 0; redirect_in_g = 0; parse_err = 0;
+    nword_toks = 0; gt_tok = -1; lt_tok = -1;
     for (int k = 0; k < ntok_g; k++) {
         if (tok_kind[k] == TOK_PIPE) {
             if (argc == 0) {
@@ -1578,6 +1587,18 @@ static int shell_parse(const char *line)
                 return PARSE_ERROR;
             }
             redirect_g = tok_ptr[k+1];
+            k++;
+        } else if (tok_kind[k] == TOK_LT) {
+            lt_tok = k; lt_stage = nst;
+            if (redirect_in_g) {
+                parse_err = "multiple input redirections";
+                return PARSE_ERROR;
+            }
+            if (k + 1 >= ntok_g || tok_kind[k+1] != TOK_WORD) {
+                parse_err = "missing input redirect target";
+                return PARSE_ERROR;
+            }
+            redirect_in_g = tok_ptr[k+1];
             k++;
         } else {
             stg_argv[na++] = tok_ptr[k]; argc++;
@@ -1909,10 +1930,19 @@ static int run_external_pipeline(void)
         }
         sys_close(fd);
     }
+    long ifd = -1;
+    if (redirect_in_g) {
+        ifd = sys_open(redirect_in_g);
+        if (ifd < 0) {
+            puts_u("shell: cannot open "); puts_u(redirect_in_g);
+            puts_u("\r\n"); last_status = 1; return 0;
+        }
+    }
     long tfd = -1;
     if (redirect_g) {
         tfd = sys_fcreate(redirect_g);
         if (tfd < 0) {
+            if (ifd >= 0) sys_close(ifd);
             puts_u("shell: cannot create "); puts_u(redirect_g);
             puts_u("\r\n"); last_status = 1; return 0;
         }
@@ -1927,7 +1957,8 @@ static int run_external_pipeline(void)
         if (s < nstages_g - 1 && sys_pipe(cur) < 0) { failed = 1; break; }
         /* Every stage's stdin and stdout come through the
          * map - the first stage's stdin is the shell's own
-         * fd 0 and the last stage's stdout is the shell's
+         * fd 0 (or the '<' input target) and the last
+         * stage's stdout is the shell's
          * fd 1 (or the redirect target). Mapping them (pin
          * cleared on install) matters: the default console
          * slots are pinned, so an unmapped last stage could
@@ -1935,7 +1966,9 @@ static int run_external_pipeline(void)
          * close-failure code despite succeeding. */
         long map[5];
         int np = 0;
-        map[1 + np * 2] = 0; map[2 + np * 2] = (s > 0) ? prev_r : 0; np++;
+        map[1 + np * 2] = 0;
+        map[2 + np * 2] = (s > 0) ? prev_r : (ifd >= 0 ? ifd : 0);
+        np++;
         map[1 + np * 2] = 1;
         map[2 + np * 2] = (s < nstages_g - 1) ? cur[1] : (tfd >= 0 ? tfd : 1);
         np++;
@@ -1961,6 +1994,7 @@ static int run_external_pipeline(void)
         if (cur[0] >= 0) { sys_close(cur[1]); prev_r = cur[0]; }
     }
     if (prev_r >= 0) sys_close(prev_r);
+    if (ifd >= 0) sys_close(ifd);
     if (tfd >= 0) sys_close(tfd);
     /* Process groups (Phase 18 inc.4): a multi-stage
      * external pipeline shares one group, led by the
@@ -2018,7 +2052,7 @@ static int run_external_pipeline(void)
         return 0;
     }
     last_status = 0;
-    return redirect_g ? -1 : 0;
+    return (redirect_g || redirect_in_g) ? -1 : 0;
 }
 
 static int run_pipeline(const char *line)
@@ -2038,6 +2072,11 @@ static int run_pipeline(const char *line)
     }
     if (redirect_g && gt_stage != nstages_g - 1) {
         puts_u("shell: redirection in a pipeline must be on the last stage\r\n");
+        last_status = 1;
+        return 0;
+    }
+    if (redirect_in_g && lt_stage != 0) {
+        puts_u("shell: input redirection in a pipeline must be on the first stage\r\n");
         last_status = 1;
         return 0;
     }
@@ -2125,6 +2164,14 @@ static int run_pipeline(const char *line)
             return 0;
         }
         if (next > 0) return run_external_pipeline();
+    }
+    /* '<' reached the builtin pipeline path (fix1):
+     * refused by name - input redirection is wired
+     * only for external commands. */
+    if (redirect_in_g) {
+        puts_u("shell: input redirection only supported for external commands\r\n");
+        last_status = 1;
+        return 0;
     }
     long tfd = -1;
     if (redirect_g) {
@@ -2316,7 +2363,7 @@ static int execute_line(char *line, long n)
             }
         }
     }
-    if (bg_line && redirect_g) {
+    if (bg_line && (redirect_g || redirect_in_g)) {
         puts_u("shell: & not supported with redirection\r\n");
         last_status = 1;
         return 0;
@@ -2329,7 +2376,8 @@ static int execute_line(char *line, long n)
         return 0;
     }
 
-    if (nstages_g == 1 && !redirect_g && stg_argc[0] == 1 && !bg_line) {
+    if (nstages_g == 1 && !redirect_g && !redirect_in_g
+        && stg_argc[0] == 1 && !bg_line) {
         int ar = var_try_assign(stg_argv[0]);
         if (ar) {
             /* An assignment line's status is the assignment's
@@ -2397,6 +2445,46 @@ static int execute_line(char *line, long n)
                 if (!xerr) redirect_g = tbuf;
             }
         }
+        if (redirect_in_g) {
+            /* The '<' target cooks exactly like the '>'
+             * target above: expand if needed, then glob
+             * (one match replaces, zero stay literal,
+             * more is ambiguous). Its own buffer: tbuf
+             * may already hold the '>' target. */
+            char ibuf[256];
+            unsigned char imask[256];
+            int ist = 0;
+            if (str_needs_expand(redirect_in_g)) {
+                ist = expand_str(redirect_in_g, ibuf, 256, imask);
+                if (ist) xerr = ist;
+                else if (!ibuf[0]) {
+                    puts_u("shell: empty input redirect target\r\n");
+                    last_status = 1;
+                    return 0;
+                }
+            } else {
+                int ii = 0;
+                while (redirect_in_g[ii] && ii < 255) {
+                    ibuf[ii] = redirect_in_g[ii];
+                    imask[ii] = 1;
+                    ii++;
+                }
+                ibuf[ii] = '\0';
+            }
+            if (!ist) {
+                if (glob_candidate(ibuf, imask)) {
+                    int gn = glob_collect(ibuf, imask);
+                    if (gn < 0) xerr = -2;
+                    else if (gn > 1) {
+                        puts_u("shell: ambiguous redirect\r\n");
+                        last_status = 1;
+                        return 0;
+                    }
+                    else if (gn == 1) gcopy(ibuf, glob_store[0]);
+                }
+                if (!xerr) redirect_in_g = ibuf;
+            }
+        }
         const char *w = stg_argv[0];
         if (str_needs_expand(w)) {
             cmd_exp = 1;
@@ -2438,6 +2526,26 @@ static int execute_line(char *line, long n)
     }
 
     if (nstages_g > 1) return run_pipeline(line);
+
+    /* Input redirection on a single external command
+     * (Phase 20 inc.10 fix1): the line takes the pipeline
+     * route so run_external_pipeline wires the opened
+     * file as the stage's fd 0 through the inherit map.
+     * A bare single .elf line WITHOUT '<' keeps the
+     * legacy dispatch (and its echo fallback) unchanged. */
+    if (redirect_in_g && slen_u(cmd) >= 4
+        && streq(cmd + slen_u(cmd) - 4, ".elf"))
+        return run_pipeline(line);
+
+    /* '<' on anything else single-stage (a builtin, the
+     * exec form, run) is refused by name before anything
+     * runs or is created: input redirection is wired
+     * only for external commands. */
+    if (redirect_in_g) {
+        puts_u("shell: input redirection only supported for external commands\r\n");
+        last_status = 1;
+        return 0;
+    }
 
     /* Single-stage arg, built exactly as before — except that
      * a '$' anywhere in the stage's words makes the raw text
