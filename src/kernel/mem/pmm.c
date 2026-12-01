@@ -75,12 +75,30 @@ void pmm_init(struct memory_map *memmap)
 
 uint64_t pmm_alloc_page(void)
 {
-    for (uint32_t f = 0; f < total_frames; ++f)
+    /* opt-003: word-level scan (opt-001 finding 1).
+     * The bitmap stays the only source of truth:
+     * fully-allocated words (all ones) are skipped
+     * in bulk and the lowest clear bit of the first
+     * non-full word is taken, so the frame returned
+     * is exactly the lowest free frame - the same
+     * frame the old bit-by-bit scan from frame 0
+     * returned for any bitmap state. Bits beyond
+     * total_frames are set at init and never
+     * cleared (pmm_free_page refuses them), so no
+     * out-of-range frame can be handed out. */
+    for (uint32_t w = 0; w < MAX_FRAMES / 32; ++w)
     {
-        if (!bitmap_test(f))
+        uint32_t word = bitmap[w];
+        if (word == 0xFFFFFFFFu)
+            continue;
+        for (uint32_t b = 0; b < 32; ++b)
         {
-            bitmap_set(f);
-            return (uint64_t)f * PAGE_SIZE;
+            if (!(word & (1u << b)))
+            {
+                uint32_t f = w * 32 + b;
+                bitmap_set(f);
+                return (uint64_t)f * PAGE_SIZE;
+            }
         }
     }
     return 0; /* out of memory */
