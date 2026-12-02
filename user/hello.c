@@ -759,7 +759,8 @@ static void cmd_df(const char *arg)
 }
 
 /* httpd <port> <file> (Phase 12 inc.5): serve one connection.
- * Reads the request line (up to the first CRLF, bounded), then
+ * Reads the request line (until CRLF or a bare LF, bounded
+ * at 512 bytes), then
  * replies HTTP/1.0 200 with the named MyFS file as the body,
  * or 404 with a short body when the file does not exist. Files
  * are served up to an 8192-byte cap. */

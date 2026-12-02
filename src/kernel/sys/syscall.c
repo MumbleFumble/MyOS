@@ -1047,8 +1047,17 @@ static int64_t sys_readdir(uint64_t index, uint64_t name_buf_va)
 /* SYS_TIME: time(buf) — write current RTC time into caller's struct */
 static int64_t sys_time(uint64_t buf_va)
 {
-    rtc_time_t *t = (rtc_time_t *)buf_va;
-    rtc_read(t);
+    /* Phase 21 inc.2: this handler previously had
+     * NO check of any kind (not even NULL) and
+     * wrote through the raw pointer. Validate the
+     * full extent, fill a kernel struct, copy out
+     * whole. NULL/bad -> EFAULT (the handler has
+     * no -1 arg path of its own). */
+    if (!user_range_ok(buf_va, sizeof(rtc_time_t), 1))
+        return EFAULT;
+    rtc_time_t t;
+    rtc_read(&t);
+    if (copy_to_user(buf_va, &t, sizeof t) != 0) return EFAULT;
     return 0;
 }
 
@@ -1059,8 +1068,19 @@ static int64_t sys_telemetry(uint64_t buf_va, uint64_t max_tasks)
 {
     if (!buf_va || max_tasks == 0 || max_tasks > MAX_TASKS)
         return -1;
-    task_stat_t *buf = (task_stat_t *)buf_va;
-    return (int64_t)sched_get_stats(buf, (int)max_tasks);
+    /* Phase 21 inc.2: validate the full extent,
+     * fill the caller's stage (56 x 32 = 1792 <=
+     * 4096), copy out whole. */
+    if (!user_range_ok(buf_va,
+                       max_tasks * sizeof(task_stat_t), 1))
+        return EFAULT;
+    struct task *t = sched_current_task();
+    int n = sched_get_stats((task_stat_t *)t->stage,
+                            (int)max_tasks);
+    if (n > 0 && copy_to_user(buf_va, t->stage,
+                 (uint64_t)n * sizeof(task_stat_t)) != 0)
+        return EFAULT;
+    return (int64_t)n;
 }
 
 /* SYS_SETPOLICY: setpolicy(index) — swap the active scheduling policy.
@@ -1168,21 +1188,56 @@ static int64_t sys_io_drain(uint64_t buf_va, uint64_t max_records)
 {
     if (!buf_va || max_records == 0 || max_records > 1024)
         return -1;
-    struct io_record *buf = (struct io_record *)buf_va;
-    return (int64_t)io_trace_drain(buf, (int)max_records);
+    /* Phase 21 inc.2: validate the full extent
+     * BEFORE the drain touches the ring (a refused
+     * call clears nothing), then stage through
+     * the caller's bounce buffer in chunks, the
+     * sys_telemetry_drain shape. */
+    if (!user_range_ok(buf_va,
+                       max_records * sizeof(struct io_record), 1))
+        return EFAULT;
+    struct task *t = sched_current_task();
+    int64_t total = 0;
+    while (total < (int64_t)max_records) {
+        int64_t want = (int64_t)max_records - total;
+        int chunk = (int)(sizeof(t->stage) / sizeof(struct io_record));
+        if (want < chunk) chunk = (int)want;
+        int n = io_trace_drain((struct io_record *)t->stage, chunk);
+        if (n <= 0) break;
+        if (copy_to_user(buf_va + (uint64_t)total * sizeof(struct io_record),
+                         t->stage,
+                         (uint64_t)n * sizeof(struct io_record)) != 0)
+            return EFAULT;
+        total += n;
+        if (n < chunk) break;
+    }
+    return total;
 }
 
 /* SYS_BCACHE_STAT: bcache_stat(hits_va, misses_va)
- * Writes cache hit/miss counters to userspace. Returns 0 or -1. */
+ * Writes cache hit/miss counters to userspace. Returns 0,
+ * -1 on NULL hits/misses, or EFAULT on a bad range. */
 static int64_t sys_bcache_stat(uint64_t hits_va, uint64_t misses_va,
                                uint64_t dirty_va)
 {
     if (!hits_va || !misses_va)
         return -1;
-    *(uint64_t *)hits_va = bcache_hits();
-    *(uint64_t *)misses_va = bcache_misses();
-    if (dirty_va)
-        *(uint64_t *)dirty_va = bcache_dirty_count();
+    /* Phase 21 inc.2: validate ALL THREE pointers
+     * (the optional dirty included) before writing
+     * any of them - all-or-nothing, so a refused
+     * call writes nothing. */
+    if (!user_range_ok(hits_va, sizeof(uint64_t), 1) ||
+        !user_range_ok(misses_va, sizeof(uint64_t), 1) ||
+        (dirty_va && !user_range_ok(dirty_va, sizeof(uint64_t), 1)))
+        return EFAULT;
+    uint64_t h = bcache_hits();
+    uint64_t m = bcache_misses();
+    if (copy_to_user(hits_va, &h, sizeof h) != 0) return EFAULT;
+    if (copy_to_user(misses_va, &m, sizeof m) != 0) return EFAULT;
+    if (dirty_va) {
+        uint64_t d = bcache_dirty_count();
+        if (copy_to_user(dirty_va, &d, sizeof d) != 0) return EFAULT;
+    }
     return 0;
 }
 
@@ -1862,10 +1917,23 @@ static int64_t sys_raw_sector(uint64_t idx, uint64_t buf_va, uint64_t is_write)
         return -1;
     uint32_t lba = total - RAW_SCRATCH_SECTORS + (uint32_t)idx;
     /* Phase 6 inc.2: route through the block cache, so the hook
-     * exercises bcache_write (write-back) / bcache_read. */
-    if (is_write)
-        return bcache_write(lba, (const uint8_t *)buf_va);
-    return bcache_read(lba, (uint8_t *)buf_va);
+     * exercises bcache_write (write-back) / bcache_read.
+     * Phase 21 inc.2: the transfer stages through
+     * the caller's bounce buffer - the write side
+     * copies in first, the read side validates the
+     * full extent before the read, so a refused
+     * call touches no sector and writes nothing. */
+    struct task *t = sched_current_task();
+    if (is_write) {
+        if (copy_from_user(t->stage, buf_va, 512) != 0)
+            return EFAULT;
+        return bcache_write(lba, (const uint8_t *)t->stage);
+    }
+    if (!user_range_ok(buf_va, 512, 1)) return EFAULT;
+    int rc = bcache_read(lba, (uint8_t *)t->stage);
+    if (rc != 0) return rc;
+    if (copy_to_user(buf_va, t->stage, 512) != 0) return EFAULT;
+    return rc;
 }
 
 /* SYS_PREFETCH_POLICY: prefetch_policy(index) -> 0 or -1.
@@ -1928,7 +1996,15 @@ struct df_out {
 static int64_t sys_df(uint64_t out_va)
 {
     if (!out_va) return -1;
-    return diskfs_df((struct diskfs_df *)out_va);
+    /* Phase 21 inc.2: validate, fill a kernel
+     * struct, copy out whole. */
+    if (!user_range_ok(out_va, sizeof(struct diskfs_df), 1))
+        return EFAULT;
+    struct diskfs_df o;
+    int rc = diskfs_df(&o);
+    if (rc != 0) return rc;
+    if (copy_to_user(out_va, &o, sizeof o) != 0) return EFAULT;
+    return rc;
 }
 
 /* SYS_PMMSTAT (Phase 20 inc.3): PMM free/total page counts
@@ -1982,8 +2058,30 @@ static int64_t sys_access_drain(uint64_t buf_va, uint64_t max_records)
 {
     if (!buf_va || max_records == 0 || max_records > 4096)
         return -1;
-    struct access_record *buf = (struct access_record *)buf_va;
-    return (int64_t)access_trace_drain(buf, (int)max_records);
+    /* Phase 21 inc.2: validate the full extent
+     * BEFORE the drain touches the ring (a refused
+     * call clears nothing), then stage through
+     * the caller's bounce buffer in chunks, the
+     * sys_telemetry_drain shape. */
+    if (!user_range_ok(buf_va,
+                       max_records * sizeof(struct access_record), 1))
+        return EFAULT;
+    struct task *t = sched_current_task();
+    int64_t total = 0;
+    while (total < (int64_t)max_records) {
+        int64_t want = (int64_t)max_records - total;
+        int chunk = (int)(sizeof(t->stage) / sizeof(struct access_record));
+        if (want < chunk) chunk = (int)want;
+        int n = access_trace_drain((struct access_record *)t->stage, chunk);
+        if (n <= 0) break;
+        if (copy_to_user(buf_va + (uint64_t)total * sizeof(struct access_record),
+                         t->stage,
+                         (uint64_t)n * sizeof(struct access_record)) != 0)
+            return EFAULT;
+        total += n;
+        if (n < chunk) break;
+    }
+    return total;
 }
 
 /* -----------------------------------------------------------------------
