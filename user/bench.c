@@ -15,6 +15,8 @@
  *   bench.elf fs             create/write/sync x50 files
  *   bench.elf udp <ip> <pt>  UDP sink rate (to the peer)
  *   bench.elf tcp <ip> <pt>  TCP stream rate (to the peer)
+ *   bench.elf sendto <ip> <pt>   UDP sendto rate (opt-007)
+ *   bench.elf tcprecv <ip> <pt>  TCP recv, small reads (opt-007)
  *
  * Every subcommand prints "BENCH <name> begin" first
  * (the host driver's wall-clock start marker) and a
@@ -242,6 +244,121 @@ static int bench_tcp(const char *ips, const char *ports)
     return 0;
 }
 
+/* Metric B (opt-007, gates opt-001 finding 8):
+ * SENDTO_N datagrams of SENDTO_LEN bytes back to
+ * back through sys_sendto, then one 8-byte
+ * terminator datagram carrying the claimed count
+ * ("BEND" + count, big-endian). The peer counts
+ * the timed datagrams itself and reports counted
+ * vs claimed; bench.sh drops any run where they
+ * differ, so dropped datagrams cannot read as
+ * fast. Guest ticks are recorded; the rate is
+ * host-measured at the peer, like udp. */
+#define SENDTO_N 20000
+#define SENDTO_LEN 512
+static unsigned char sbuf[SENDTO_LEN];
+
+static int bench_sendto(const char *ips, const char *ports)
+{
+    unsigned char ip[4];
+    long port = parse_u(ports);
+    if (parse_ip(ips, ip) != 0 || port <= 0 || port > 65535) {
+        puts_u("BENCH sendto FAIL args\r\n");
+        return 1;
+    }
+    puts_u("BENCH sendto begin\r\n");
+    long fd = sys_socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) { puts_u("BENCH sendto FAIL socket\r\n"); return 1; }
+    for (int i = 0; i < SENDTO_LEN; i++) sbuf[i] = (unsigned char)(i & 0xFF);
+    struct sendto_args a;
+    a.data = sbuf;
+    a.len = SENDTO_LEN;
+    a.dst_port = (unsigned short)port;
+    long t0 = own_ticks();
+    for (long i = 0; i < SENDTO_N; i++) {
+        if (sys_sendto(fd, ip, &a) != SENDTO_LEN) {
+            puts_u("BENCH sendto FAIL sendto\r\n");
+            return 1;
+        }
+    }
+    long dt = own_ticks() - t0;
+    unsigned char term[8];
+    term[0] = 'B'; term[1] = 'E'; term[2] = 'N'; term[3] = 'D';
+    term[4] = (unsigned char)((SENDTO_N >> 24) & 0xFF);
+    term[5] = (unsigned char)((SENDTO_N >> 16) & 0xFF);
+    term[6] = (unsigned char)((SENDTO_N >> 8) & 0xFF);
+    term[7] = (unsigned char)(SENDTO_N & 0xFF);
+    a.data = term;
+    a.len = 8;
+    sys_sendto(fd, ip, &a);
+    sys_close(fd);
+    puts_u("BENCH sendto sent="); putn(SENDTO_N);
+    puts_u(" len="); putn(SENDTO_LEN);
+    puts_u(" ticks="); putn(dt); puts_u("\r\n");
+    return 0;
+}
+
+/* Metric A (opt-007, gates opt-001 finding 4):
+ * the peer streams RECV_TOTAL bytes of the known
+ * pattern (byte k = k & 0xFF); the guest reads
+ * with RECV_READ-byte reads. TCP_RX_CAP is 2048,
+ * so on a full window each 64-byte read leaves a
+ * 1984-byte remainder for tcp_conn_recv to shift:
+ * the shift, not the copy-out, dominates the
+ * per-read cost, which is the audit's evidence
+ * shape. Every byte is verified against the
+ * pattern and the total is exact, so a short or
+ * corrupted stream cannot read as fast. The
+ * rate is host-measured at the peer (first
+ * payload to final ACK): the peer sends only as
+ * fast as this guest's window opens, so the span
+ * prices the guest's per-read cost. The guest's
+ * own telemetry ticks are printed as a diagnostic
+ * only - they read ~0 because the reader blocks
+ * on the socket rather than running. Connect is
+ * outside the timed span. */
+#define RECV_TOTAL 262144
+#define RECV_READ 64
+static unsigned char rbuf[RECV_READ];
+
+static int bench_tcprecv(const char *ips, const char *ports)
+{
+    unsigned char ip[4];
+    long port = parse_u(ports);
+    if (parse_ip(ips, ip) != 0 || port <= 0 || port > 65535) {
+        puts_u("BENCH tcprecv FAIL args\r\n");
+        return 1;
+    }
+    puts_u("BENCH tcprecv begin\r\n");
+    long fd = sys_socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) { puts_u("BENCH tcprecv FAIL socket\r\n"); return 1; }
+    struct connect_args ca;
+    ca.port = (unsigned short)port;
+    if (sys_connect(fd, ip, &ca) != 0) {
+        puts_u("BENCH tcprecv FAIL connect\r\n");
+        return 1;
+    }
+    long t0 = own_ticks();
+    long got = 0;
+    while (got < RECV_TOTAL) {
+        long r = sys_read(fd, rbuf, RECV_READ);
+        if (r <= 0) { puts_u("BENCH tcprecv FAIL eof\r\n"); return 1; }
+        for (long i = 0; i < r; i++) {
+            if (rbuf[i] != (unsigned char)((got + i) & 0xFF)) {
+                puts_u("BENCH tcprecv FAIL verify\r\n");
+                return 1;
+            }
+        }
+        got += r;
+    }
+    long dt = own_ticks() - t0;
+    sys_close(fd);
+    puts_u("BENCH tcprecv bytes="); putn(got);
+    puts_u(" read="); putn(RECV_READ);
+    puts_u(" ticks="); putn(dt); puts_u("\r\n");
+    return 0;
+}
+
 void _start(long argc, char **argv)
 {
     int rc = 1;
@@ -250,6 +367,8 @@ void _start(long argc, char **argv)
     else if (argc >= 2 && streq(argv[1], "fs"))   rc = bench_fs();
     else if (argc >= 4 && streq(argv[1], "udp"))  rc = bench_udp(argv[2], argv[3]);
     else if (argc >= 4 && streq(argv[1], "tcp"))  rc = bench_tcp(argv[2], argv[3]);
-    else puts_u("BENCH usage: bench.elf pid|pipe|fs|udp <ip> <port>|tcp <ip> <port>\r\n");
+    else if (argc >= 4 && streq(argv[1], "sendto"))  rc = bench_sendto(argv[2], argv[3]);
+    else if (argc >= 4 && streq(argv[1], "tcprecv")) rc = bench_tcprecv(argv[2], argv[3]);
+    else puts_u("BENCH usage: bench.elf pid|pipe|fs|udp <ip> <port>|tcp <ip> <port>|sendto <ip> <port>|tcprecv <ip> <port>\r\n");
     sys_exit(rc);
 }

@@ -9,6 +9,15 @@ guest-initiated flows, timed host-side:
   TCP sink on 10102: accept the guest's connection,
         ACK in order, count 262144 bytes, stamp
         first/last payload arrival, take the FIN.
+  sendto sink on 10103 (opt-007): count 512 B
+        datagrams; an 8 B "BEND"+count terminator
+        carries the guest's claimed count, reported
+        alongside the counted one.
+  TCP source on 10104 (opt-007): the guest connects
+        and reads with 64 B reads; the peer streams
+        262144 bytes of the pattern byte k = k & 0xFF,
+        window-paced by the guest's ACKs, with a
+        stall resend for lost segments.
 Frame/ARP/TCP machinery follows scripts/
 compose_peer.py. RESULT file argv[1], log argv[2].
 The guest has no loopback interface; "loopback
@@ -21,7 +30,7 @@ import time
 
 RESULT = sys.argv[1]
 LOGF = sys.argv[2]
-DEADLINE = time.time() + 240
+DEADLINE = time.time() + 900
 T0 = time.time()
 
 GUEST_IP = bytes([192, 168, 77, 2])
@@ -31,6 +40,9 @@ PEER_MAC = bytes([0x02, 0x00, 0x00, 0x00, 0x00, 0x99])
 UDP_PORT, TCP_PORT = 10101, 10102
 UDP_EXPECT_N, UDP_LEN = 2000, 1024
 TCP_EXPECT = 262144
+SENDTO_PORT, RECV_PORT = 10103, 10104
+SENDTO_LEN = 512
+RECV_TOTAL = 262144
 
 F_FIN, F_SYN, F_RST, F_PSH, F_ACK = 0x01, 0x02, 0x04, 0x08, 0x10
 log = []
@@ -113,6 +125,63 @@ udp_bytes = 0
 udp_first = None
 udp_last = None
 tcp = None  # dict: iss, seq, rcv_nxt, bytes, first, last, fin
+sto_n = 0
+sto_first = None
+sto_last = None
+sto_claimed = None
+tsend = None  # dict: iss, gport, acked, sent, wnd, first, ack_time, fin, last_prog
+
+
+def tsend_pump(now):
+    if tsend is None:
+        return
+    while tsend["sent"] < RECV_TOTAL:
+        inflight = tsend["sent"] - tsend["acked"]
+        if inflight >= tsend["wnd"]:
+            break
+        n = min(1024, tsend["wnd"] - inflight, RECV_TOTAL - tsend["sent"])
+        if n <= 0:
+            break
+        off = tsend["sent"]
+        payload = bytes(((off + i) & 0xFF) for i in range(n))
+        send_tcp(tsend["gport"], RECV_PORT, tsend["iss"] + 1 + off,
+                 tsend["gisn"] + 1, F_PSH | F_ACK, payload)
+        if tsend["first"] is None:
+            tsend["first"] = now
+        tsend["sent"] += n
+
+
+def handle_tsend(fr, pkt, ihl, tot, now):
+    global tsend
+    seg = pkt[ihl:tot]
+    sport, dport, seq, ack = struct.unpack(">HHII", seg[:12])
+    doff = (seg[12] >> 4) * 4
+    flags = seg[13]
+    wnd = struct.unpack(">H", seg[14:16])[0]
+    if flags & F_SYN and not flags & F_ACK:
+        if tsend is None:
+            tsend = {"iss": 7000 + RECV_PORT, "gport": sport,
+                     "gisn": seq, "acked": 0, "sent": 0,
+                     "wnd": wnd, "first": None, "ack_time": None,
+                     "fin": False, "last_prog": now}
+            log.append(f"{now - T0:7.3f} tsend syn from {sport} wnd={wnd}")
+        send_tcp(sport, RECV_PORT, tsend["iss"], seq + 1, F_SYN | F_ACK)
+        return
+    if tsend is None or sport != tsend["gport"]:
+        return
+    if flags & F_ACK:
+        tsend["wnd"] = wnd
+        rel = ack - (tsend["iss"] + 1)
+        if 0 <= rel <= RECV_TOTAL and rel > tsend["acked"]:
+            tsend["acked"] = rel
+            tsend["last_prog"] = now
+            if rel >= RECV_TOTAL and tsend["ack_time"] is None:
+                tsend["ack_time"] = now
+    if flags & F_FIN:
+        tsend["fin"] = True
+        send_tcp(sport, RECV_PORT, tsend["iss"] + 1 + tsend["sent"],
+                 tsend["gisn"] + 2, F_ACK)
+    tsend_pump(now)
 
 
 def handle(fr):
@@ -137,9 +206,21 @@ def handle(fr):
         if len(udp) < 8:
             return
         sport, dport, ulen = struct.unpack(">HHH", udp[:6])
+        plen = min(ulen - 8, len(udp) - 8)
+        if dport == SENDTO_PORT:
+            global sto_n, sto_first, sto_last, sto_claimed
+            payload = udp[8:8 + plen]
+            if plen == 8 and payload[:4] == b"BEND":
+                sto_claimed = struct.unpack(">I", payload[4:8])[0]
+                log.append(f"{now - T0:7.3f} sendto terminator claimed={sto_claimed} counted={sto_n}")
+            elif plen == SENDTO_LEN:
+                sto_n += 1
+                if sto_first is None:
+                    sto_first = now
+                sto_last = now
+            return
         if dport != UDP_PORT:
             return
-        plen = min(ulen - 8, len(udp) - 8)
         udp_n += 1
         udp_bytes += plen
         if udp_first is None:
@@ -154,6 +235,9 @@ def handle(fr):
     doff = (seg[12] >> 4) * 4
     flags = seg[13]
     payload = seg[doff:]
+    if dport == RECV_PORT:
+        handle_tsend(fr, pkt, ihl, tot, now)
+        return
     if dport != TCP_PORT:
         return
     if flags & F_SYN and not flags & F_ACK:
@@ -186,12 +270,30 @@ def handle(fr):
 while time.time() < DEADLINE:
     for fr in poll_frames():
         handle(fr)
+    if tsend is not None and tsend["acked"] < tsend["sent"] \
+            and time.time() - tsend["last_prog"] > 0.5:
+        off = tsend["acked"]
+        n = min(1024, tsend["sent"] - off)
+        payload = bytes(((off + i) & 0xFF) for i in range(n))
+        send_tcp(tsend["gport"], RECV_PORT, tsend["iss"] + 1 + off,
+                 tsend["gisn"] + 1, F_PSH | F_ACK, payload)
+        tsend["last_prog"] = time.time()
+        log.append(f"{time.time() - T0:7.3f} tsend stall resend off={off} n={n}")
     if udp_n >= UDP_EXPECT_N and tcp is not None \
-            and tcp["bytes"] >= TCP_EXPECT and tcp["fin"]:
+            and tcp["bytes"] >= TCP_EXPECT and tcp["fin"] \
+            and sto_claimed is not None and tsend is not None \
+            and tsend["acked"] >= RECV_TOTAL and tsend["fin"]:
         uspan = (udp_last - udp_first) if udp_first else 0.0
         tspan = (tcp["last"] - tcp["first"]) if tcp["first"] else 0.0
+        sspan = (sto_last - sto_first) if sto_first else 0.0
+        rspan = (tsend["ack_time"] - tsend["first"]) \
+            if tsend["first"] and tsend["ack_time"] else 0.0
         finish(f"BENCHPEER OK udp_bytes={udp_bytes} udp_span_s={uspan:.4f} "
-               f"tcp_bytes={tcp['bytes']} tcp_span_s={tspan:.4f}")
+               f"tcp_bytes={tcp['bytes']} tcp_span_s={tspan:.4f} "
+               f"sendto_n={sto_n} sendto_claimed={sto_claimed} sendto_span_s={sspan:.4f} "
+               f"tcprecv_acked={tsend['acked']} tcprecv_span_s={rspan:.4f}")
     time.sleep(0.01)
 fail(f"timeout udp_n={udp_n} udp_bytes={udp_bytes} "
-     f"tcp={None if tcp is None else (tcp['bytes'], tcp['fin'])}")
+     f"tcp={None if tcp is None else (tcp['bytes'], tcp['fin'])} "
+     f"sto_n={sto_n} sto_claimed={sto_claimed} "
+     f"tsend={None if tsend is None else (tsend['acked'], tsend['sent'], tsend['fin'])}")

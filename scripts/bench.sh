@@ -23,6 +23,8 @@ SEED="${BENCH_SEED:-$HOME/workspace/bench_seed.img}"
 WORK="$HOME/workspace/bench_runs"
 UDP_PORT=10101
 TCP_PORT=10102
+SENDTO_PORT=10103
+RECV_PORT=10104
 
 mkdir -p "$WORK"
 make iso CROSS_COMPILE= > "$WORK/make.log" 2>&1 || { echo "BENCH FAIL: build"; exit 1; }
@@ -144,10 +146,22 @@ run_once() { # idx icount(0/1)
   type_word "$mon" "exec bench.elf tcp 192.168.77.1 $TCP_PORT" || return 1
   wait_serial "BENCH tcp sent=" 180 "$serial" || { echo "run$idx tcp timeout"; kill $qemu_pid $peer_pid 2>/dev/null; return 1; }
 
-  for i in $(seq 1 60); do [ -f "$result" ] && break; sleep 0.5; done
+  type_word "$mon" "exec bench.elf sendto 192.168.77.1 $SENDTO_PORT" || return 1
+  wait_serial "BENCH sendto sent=" 300 "$serial" || { echo "run$idx sendto timeout"; kill $qemu_pid $peer_pid 2>/dev/null; return 1; }
+  grep -a -o "BENCH sendto sent=[0-9]* len=[0-9]* ticks=[0-9]*" "$serial" | tail -1 \
+    | sed -e 's/BENCH sendto sent=/sendto_sent=/' -e 's/ len=/\nsendto_len=/' -e 's/ ticks=/\nsendto_guest_ticks=/' >> "$dir/metrics.txt"
+
+  type_word "$mon" "exec bench.elf tcprecv 192.168.77.1 $RECV_PORT" || return 1
+  wait_serial "BENCH tcprecv bytes=" 600 "$serial" || { echo "run$idx tcprecv timeout"; kill $qemu_pid $peer_pid 2>/dev/null; return 1; }
+  grep -a -o "BENCH tcprecv bytes=[0-9]* read=[0-9]* ticks=[0-9]*" "$serial" | tail -1 \
+    | sed -e 's/BENCH tcprecv bytes=/tcprecv_bytes=/' -e 's/ read=/\ntcprecv_read=/' -e 's/ ticks=/\ntcprecv_ticks=/' >> "$dir/metrics.txt"
+
+  for i in $(seq 1 120); do [ -f "$result" ] && break; sleep 0.5; done
   if [ -f "$result" ]; then
     grep -a -o "udp_bytes=[0-9]* udp_span_s=[0-9.]*" "$result" | tr ' ' '\n' >> "$dir/metrics.txt"
     grep -a -o "tcp_bytes=[0-9]* tcp_span_s=[0-9.]*" "$result" | tr ' ' '\n' >> "$dir/metrics.txt"
+    grep -a -o "sendto_n=[0-9]* sendto_claimed=[0-9]* sendto_span_s=[0-9.]*" "$result" | tr ' ' '\n' >> "$dir/metrics.txt"
+    grep -a -o "tcprecv_acked=[0-9]* tcprecv_span_s=[0-9.]*" "$result" | tr ' ' '\n' >> "$dir/metrics.txt"
   else
     echo "run$idx: PEER RESULT MISSING" >> "$dir/metrics.txt"
   fi
@@ -208,6 +222,8 @@ metrics = [
     ("fs_wall_s", series(lambda d: d["fs_wall_s"]), "host wall, BENCH fs begin -> result; 50 create/write/sync ops x 4096 B over 10 names (DISKFS_MAX_FILES=64, ~45 system files aboard), sys_bcache_sync per op (no fsync syscall in tree)"),
     ("udp_bytes_per_s", series(lambda d: d["udp_bytes"] / d["udp_span_s"]), "host-measured at peer, guest<->peer 192.168.77.1 framed backend (no guest loopback iface); 2000 x 1024 B datagrams"),
     ("tcp_bytes_per_s", series(lambda d: d["tcp_bytes"] / d["tcp_span_s"]), "host-measured at peer, guest<->peer 192.168.77.1 framed backend; 262144 B stream (span dominated by the guest stream writer 10-tick wait slices: 256 segments x ~0.1 s)"),
+    ("sendto_per_s", series(lambda d: d["sendto_n"] / d["sendto_span_s"] if d["sendto_n"] == d["sendto_claimed"] == d["sendto_sent"] else (_ for _ in ()).throw(KeyError("unconfirmed"))), "host-measured at peer, framed backend; 20000 x 512 B sys_sendto datagrams, peer-counted vs guest-claimed (runs where the counts differ are dropped, so loss cannot read as fast)"),
+    ("tcp_recv_bytes_per_s", series(lambda d: d["tcprecv_acked"] / d["tcprecv_span_s"] if d["tcprecv_acked"] == 262144 else (_ for _ in ()).throw(KeyError("short"))), "host-measured at peer (first payload -> final ACK), framed backend; peer streams 262144 B of pattern byte k = k & 0xFF window-paced by the guest, guest reads 64 B at a time (TCP_RX_CAP 2048: each read shifts the ~1984 B remainder in tcp_conn_recv); every byte verified in the guest, peer confirms acked == 262144. Guest own-ticks read ~0 (the reader blocks, not runs) and are kept only as a diagnostic"),
 ]
 head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
 lines = []

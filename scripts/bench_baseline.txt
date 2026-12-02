@@ -9,6 +9,8 @@ pipe_bytes_per_s median=49414144.000 spread=3276800.000 n=5  # guest ticks at 10
 fs_wall_s median=14.425 spread=0.989 n=5  # host wall, BENCH fs begin -> result; 50 create/write/sync ops x 4096 B over 10 names (DISKFS_MAX_FILES=64, ~45 system files aboard), sys_bcache_sync per op (no fsync syscall in tree)
 udp_bytes_per_s median=20665993.946 spread=7400267.486 n=5  # host-measured at peer, guest<->peer 192.168.77.1 framed backend (no guest loopback iface); 2000 x 1024 B datagrams
 tcp_bytes_per_s median=10281.286 spread=0.363 n=5  # host-measured at peer, guest<->peer 192.168.77.1 framed backend; 262144 B stream (span dominated by the guest stream writer 10-tick wait slices: 256 segments x ~0.1 s)
+sendto_per_s median=63131.313 spread=2548.070 n=4  # host-measured at peer, framed backend; 20000 x 512 B sys_sendto datagrams, peer-counted vs guest-claimed (runs where the counts differ are dropped, so loss cannot read as fast)
+tcp_recv_bytes_per_s median=20569.025 spread=9.682 n=4  # host-measured at peer (first payload -> final ACK), framed backend; peer streams 262144 B of pattern byte k = k & 0xFF window-paced by the guest, guest reads 64 B at a time (TCP_RX_CAP 2048: each read shifts the ~1984 B remainder in tcp_conn_recv); every byte verified in the guest, peer confirms acked == 262144. Guest own-ticks read ~0 (the reader blocks, not runs) and are kept only as a diagnostic
 iso_bytes value=5314560  # stat build/myos.iso
 disk_img_bytes value=16777216  # stat build/disk.img
 
