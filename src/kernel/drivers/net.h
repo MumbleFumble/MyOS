@@ -82,7 +82,10 @@ int  net_dns_str_begin(const char *name, const uint8_t server_ip[4],
 int  net_dns_str_poll(char *out, uint32_t cap);   /* 1 done, 0 waiting, -1 error */
 void net_dns_server(uint8_t out[4]);    /* from DHCP, else 0.0.0.0 */
 
-/* TCP client (Phase 9 inc.2), driven by SYS_TCPECHO. */
+/* TCP connection states: the fd-model stack's state
+ * vocabulary (net.c's struct tcp_conn). The Phase 9
+ * SYS_TCPECHO surface that once drove a single global
+ * client is retired (Phase 20 inc.8). */
 enum { NET_TCP_CLOSED = 0, NET_TCP_SYN_SENT, NET_TCP_ESTABLISHED,
        NET_TCP_FIN_WAIT, NET_TCP_CLOSE_WAIT, NET_TCP_LAST_ACK,
        NET_TCP_LISTEN, NET_TCP_SYN_RCVD };

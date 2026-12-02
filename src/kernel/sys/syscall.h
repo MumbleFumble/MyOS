@@ -45,15 +45,15 @@
                               * 0 ok, -3 EFAULT, -4 NXDOMAIN,
                               * -5 no record, -6 timeout, -1 other
                               * (Phase 9; outcomes Phase 19 inc.4) */
-#define SYS_TCPECHO 32     /* tcpecho(ip, port, args) -> bytes received or -1 (Phase 9) */
+#define SYS_TCPECHO 32     /* RETIRED (Phase 20 inc.8): dispatch returns -1, the tree's ENOSYS shape; TCP clients live in the socket-fd model (SYS_CONNECT) */
 #define SYS_PFWEIGHTS 33   /* pfweights(mode, out) -> 0 or -1 (Phase 10) */
 #define SYS_FUNLINK 34     /* funlink(path) -> 0 or -1 (Phase 11) */
 #define SYS_FRENAME 35     /* frename(old, new) -> 0 or -1 (Phase 11) */
-#define SYS_TCPLISTEN 36   /* tcplisten(port) -> 0 or -1 (Phase 12) */
-#define SYS_TCPACCEPT 37   /* tcpaccept(out) -> 0 or -1 (Phase 12) */
-#define SYS_TCPSRV_CLOSE 38 /* tcpserve_close() -> 0 or -1 (Phase 12) */
-#define SYS_TCPSRV_SEND 39 /* tcpsrv_send(data, len) -> len or -1 (Phase 12) */
-#define SYS_TCPSRV_RECV 40 /* tcpsrv_recv(out, cap) -> n, 0=EOF, -1 (Phase 12) */        /* ping(ip_ptr, seq) -> rtt ticks or -1 (Phase 7) */     /* netsend() -> 0 or -1 (Phase 7 test frame) */     /* fcreate(path) -> fd (create/truncate) */  /* bcache_sync() -> 0 or -1 */
+#define SYS_TCPLISTEN 36   /* RETIRED (Phase 20 inc.9): dispatch returns -1 (ENOSYS shape); listeners live in the socket-fd model (SYS_LISTEN) */
+#define SYS_TCPACCEPT 37   /* RETIRED (Phase 20 inc.9): dispatch returns -1 (ENOSYS shape); see SYS_ACCEPT */
+#define SYS_TCPSRV_CLOSE 38 /* RETIRED (Phase 20 inc.9): dispatch returns -1 (ENOSYS shape); close is the fd path */
+#define SYS_TCPSRV_SEND 39 /* RETIRED (Phase 20 inc.9): dispatch returns -1 (ENOSYS shape); see SYS_WRITE on a stream fd */
+#define SYS_TCPSRV_RECV 40 /* RETIRED (Phase 20 inc.9): dispatch returns -1 (ENOSYS shape); see SYS_READ on a stream fd */
 #define SYS_DF 41          /* df(out) -> 0 or -1 (Phase 13) */
 #define SYS_BCACHE_PROBE 42 /* bcache_probe(lba) -> state bits (Phase 13) */
 #define SYS_DUP2 43        /* dup2(oldfd, newfd) -> newfd or -1 (Phase 14) */
@@ -76,12 +76,12 @@
 #define SYS_TRYWAIT 50       /* trywait(pid) -> exit code, -2 if still
                               * running, -1 if not the caller's child
                               * (Phase 18: shell job reaping) */
-#define SYS_UDPSEND 51       /* udpsend(ip, args) -> source port used
-                              * or -1, EFAULT on a bad pointer
-                              * (Phase 19: UDP datagrams for ring 3) */
-#define SYS_UDPRECV 52       /* udprecv(port, args) -> bytes received
-                              * or -1, EFAULT on a bad pointer
-                              * (Phase 19) */
+#define SYS_UDPSEND 51       /* RETIRED (Phase 20 inc.7): dispatch
+                              * returns -1 (ENOSYS shape); UDP lives in
+                              * the socket-fd model (SYS_SENDTO) */
+#define SYS_UDPRECV 52       /* RETIRED (Phase 20 inc.7): dispatch
+                              * returns -1 (ENOSYS shape); see
+                              * SYS_RECVFROM */
 #define SYS_DNSQUERY 53      /* dnsquery(name, server_or_0, args):
                               * string length on success, -3 EFAULT,
                               * -4 NXDOMAIN, -5 no record, -6 timeout,

@@ -382,21 +382,6 @@ int bcache_read_ctx(uint32_t lba, uint8_t *buf, uint32_t file_id,
     return 0;
 }
 
-void bcache_prefetch(uint32_t lba)
-{
-    /* Skip if already cached. */
-    if (bcache_lookup(lba) >= 0)
-        return;
-
-    uint8_t tmp[512];
-    if (ata_read(lba, 1, tmp) != 0)
-        return;  /* best-effort: ignore errors */
-
-    ata_lock();
-    bcache_prefetch_insert(lba, tmp);
-    ata_unlock();
-}
-
 uint64_t bcache_pollution_misses(void) { return stat_pollution; }
 
 void bcache_prefetch_insert(uint32_t lba, const uint8_t *data)
@@ -463,20 +448,6 @@ void bcache_prefetch_insert_mru(uint32_t lba, const uint8_t *data)
     cache[v].dirty = 0;
     bcache_touch(v);  /* MRU end: newest sequence number */
     bcache_restore(f);
-}
-
-void bcache_prefetch_mru(uint32_t lba)
-{
-    if (bcache_lookup(lba) >= 0)
-        return;
-
-    uint8_t tmp[512];
-    if (ata_read(lba, 1, tmp) != 0)
-        return;  /* best-effort: ignore errors */
-
-    ata_lock();
-    bcache_prefetch_insert_mru(lba, tmp);
-    ata_unlock();
 }
 
 void bcache_invalidate(void)
