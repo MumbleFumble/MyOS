@@ -92,7 +92,7 @@ struct e1000_tx_desc {
 static struct e1000_rx_desc rx_ring[RX_COUNT] __attribute__((aligned(16)));
 static struct e1000_tx_desc tx_ring[TX_COUNT] __attribute__((aligned(16)));
 static uint8_t rx_bufs[RX_COUNT][RX_BUF_SIZE];
-static uint8_t tx_buf[RX_BUF_SIZE];
+static uint8_t tx_bufs[TX_COUNT][RX_BUF_SIZE];
 
 static volatile uint32_t *mmio = 0;
 static int      net_present = 0;
@@ -246,9 +246,14 @@ int e1000_init(void)
     reg_write(REG_RDT, RX_COUNT - 1);
     reg_write(REG_RCTL, RCTL_EN | RCTL_UPE | RCTL_MPE | RCTL_BAM | RCTL_SECRC);
 
-    /* TX ring. */
+    /* TX ring. opt-005: DD starts set on every
+     * descriptor, marking it free for first use;
+     * e1000_send_locked waits on this bit before
+     * reusing a descriptor and clears it when
+     * programming, and the hardware sets it again
+     * on completion (RS in the descriptor cmd). */
     for (int i = 0; i < TX_COUNT; i++)
-        tx_ring[i].status = 0;
+        tx_ring[i].status = 1;
     uint64_t tp = phys_of(tx_ring);
     reg_write(REG_TDBAL, (uint32_t)tp);
     reg_write(REG_TDBAH, (uint32_t)(tp >> 32));
@@ -295,8 +300,8 @@ int e1000_link_up(void)
 }
 
 /* -----------------------------------------------------------------------
- * TX mutex (Phase 8 inc.2): one shared tx_buf and one synchronous
- * send path serve every task (the net task's replies, the shell's
+ * TX mutex (Phase 8 inc.2): one send path serves every task
+ * (the net task's replies, the shell's
  * ping). Mirrors the ATA sleep mutex in ata.c: owner + waiter list
  * under cli, ownership handoff on unlock, deadline backstop against
  * a lost wake. Sends only ever happen from task context (never IRQ),
@@ -374,17 +379,18 @@ int e1000_send(const uint8_t *frame, uint16_t len)
 
 static int e1000_send_locked(const uint8_t *frame, uint16_t len)
 {
-    kmemcpy(tx_buf, frame, len);
     struct e1000_tx_desc *d = &tx_ring[tx_next];
-    d->addr = phys_of(tx_buf);
-    d->length = len;
-    d->cso = 0;
-    d->css = 0;
-    d->special = 0;
-    d->status = 0;
-    d->cmd = 0x0B;   /* EOP | IFCS | RS */
-    tx_next = (tx_next + 1) % TX_COUNT;
-    reg_write(REG_TDT, tx_next);
+    /* opt-005 (finding 5): each descriptor owns its
+     * tx_bufs slot for its whole in-flight life, so a
+     * send no longer spin-waits for its own completion.
+     * The descriptor at tx_next is the oldest
+     * outstanding one; its buffer is still the
+     * hardware's until the DD bit is observed set, so
+     * the wait lives here, at reuse time, and in the
+     * common case (descriptor free or long completed)
+     * it does not spin at all. The wait keeps the old
+     * per-send spin's guard value and diagnostic
+     * shape; a timeout queues nothing and returns -1. */
     uint32_t guard = 1000000;
     while (!(*(volatile uint8_t *)&d->status & 1) && --guard) { }
     if (!guard) {
@@ -399,6 +405,16 @@ static int e1000_send_locked(const uint8_t *frame, uint16_t len)
         net_puts("\r\n");
         return -1;
     }
+    kmemcpy(tx_bufs[tx_next], frame, len);
+    d->addr = phys_of(tx_bufs[tx_next]);
+    d->length = len;
+    d->cso = 0;
+    d->css = 0;
+    d->special = 0;
+    d->status = 0;
+    d->cmd = 0x0B;   /* EOP | IFCS | RS */
+    tx_next = (tx_next + 1) % TX_COUNT;
+    reg_write(REG_TDT, tx_next);
     stat_tx++;
     return 0;
 }
