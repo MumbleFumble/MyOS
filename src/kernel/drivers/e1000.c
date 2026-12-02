@@ -9,6 +9,7 @@
  * first 16 MB.
  */
 #include "e1000.h"
+#include "../sys/kmem.h"
 #include "../arch/port_io.h"
 #include "../arch/idt.h"
 #include "../arch/timer.h"
@@ -373,8 +374,7 @@ int e1000_send(const uint8_t *frame, uint16_t len)
 
 static int e1000_send_locked(const uint8_t *frame, uint16_t len)
 {
-    for (uint16_t i = 0; i < len; i++)
-        tx_buf[i] = frame[i];
+    kmemcpy(tx_buf, frame, len);
     struct e1000_tx_desc *d = &tx_ring[tx_next];
     d->addr = phys_of(tx_buf);
     d->length = len;
@@ -413,8 +413,7 @@ int e1000_recv(uint8_t *out, uint16_t *len_out)
     uint16_t len = d->length;
     if (len > RX_BUF_SIZE)
         len = RX_BUF_SIZE;
-    for (uint16_t i = 0; i < len; i++)
-        out[i] = rx_bufs[rx_next][i];
+    kmemcpy(out, rx_bufs[rx_next], len);
     *len_out = len;
     d->status = 0;
     reg_write(REG_RDT, rx_next);

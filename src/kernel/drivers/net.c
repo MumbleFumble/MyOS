@@ -11,6 +11,7 @@
  * One outstanding ping at a time; the shell is the only client.
  */
 #include "net.h"
+#include "../sys/kmem.h"
 #include "e1000.h"
 #include "../arch/port_io.h"
 #include "../arch/timer.h"
@@ -243,8 +244,7 @@ static int send_ipv4_from(const uint8_t *src_ip, const uint8_t *dst_mac,
     ip_copy(ip + 12, src_ip);
     ip_copy(ip + 16, dst_ip);
     put_be16(ip + 10, cksum(ip, 20));
-    for (uint16_t i = 0; i < plen; i++)
-        ip[20 + i] = payload[i];
+    kmemcpy(ip + 20, payload, plen);
     uint16_t frame_len = (uint16_t)(14 + 20 + plen);
     if (frame_len < 60)
         frame_len = 60;
@@ -287,8 +287,7 @@ static void icmp_input(const uint8_t *f, uint16_t len, uint16_t ip_total)
     static uint8_t seg[2048 - 14 - 20];
     if (icmp_len > sizeof(seg))
         return;
-    for (uint32_t i = 0; i < icmp_len; i++)
-        seg[i] = icmp[i];
+    kmemcpy(seg, icmp, icmp_len);
     seg[0] = 0;                  /* echo reply */
     seg[2] = 0; seg[3] = 0;
     put_be16(seg + 2, cksum(seg, icmp_len));
@@ -1115,7 +1114,7 @@ int net_sock_recv(int id, uint8_t *out, uint32_t cap,
     int slot = s->head;
     uint32_t n = s->q[slot].len;
     if (n > cap) n = cap;
-    for (uint32_t i = 0; i < n; i++) out[i] = s->q[slot].data[i];
+    kmemcpy(out, s->q[slot].data, n);
     ip_copy(src_ip, s->q[slot].src_ip);
     *src_port = s->q[slot].src_port;
     s->head = (s->head + 1) % UDPQ_N;
@@ -1156,7 +1155,7 @@ int net_udp_send(const uint8_t dst_ip[4], const uint8_t dst_mac[6],
     put_be16(udp + 2, dst_port);
     put_be16(udp + 4, (uint16_t)(8 + len));
     udp[6] = 0; udp[7] = 0;      /* checksum 0, as DNS/DHCP */
-    for (uint16_t i = 0; i < len; i++) udp[8 + i] = data[i];
+    kmemcpy(udp + 8, data, len);
     if (send_ipv4(dst_mac, dst_ip, 17, udp, (uint16_t)(8 + len)) != 0)
         return -1;
     stat_udp_tx++;
@@ -1204,8 +1203,7 @@ static void udp_input(const uint8_t *f, uint16_t len, uint16_t ip_total)
             int slot = (sk->head + sk->count) % UDPQ_N;
             uint32_t plen = (uint32_t)ulen - 8;
             if (plen > UDPQ_PAYLOAD) plen = UDPQ_PAYLOAD;
-            for (uint32_t i = 0; i < plen; i++)
-                sk->q[slot].data[i] = udp[8 + i];
+            kmemcpy(sk->q[slot].data, udp + 8, plen);
             sk->q[slot].len = (uint16_t)plen;
             ip_copy(sk->q[slot].src_ip, ip + 12);
             sk->q[slot].src_port = be16(udp + 0);
@@ -1219,8 +1217,7 @@ static void udp_input(const uint8_t *f, uint16_t len, uint16_t ip_total)
     static uint8_t seg[2048 - 14 - 20];
     if (ulen > sizeof(seg))
         return;
-    for (uint32_t i = 0; i < ulen; i++)
-        seg[i] = udp[i];
+    kmemcpy(seg, udp, ulen);
     put_be16(seg + 0, be16(udp + 2));   /* src = the echo port */
     put_be16(seg + 2, be16(udp + 0));   /* dst = sender's port */
     seg[6] = 0; seg[7] = 0;             /* checksum 0 (legal in IPv4) */
@@ -1423,8 +1420,7 @@ static void tcp_send_raw(const uint8_t *dst_mac, const uint8_t *dst_ip,
     put_be16(seg + 14, window);
     put_be16(seg + 16, 0);
     put_be16(seg + 18, 0);
-    for (uint32_t i = 0; i < dlen; i++)
-        seg[20 + i] = data[i];
+    kmemcpy(seg + 20, data, dlen);
     put_be16(seg + 16, tcp_checksum(our_ip, dst_ip, seg, 20 + dlen));
     send_ipv4(dst_mac, dst_ip, 6, seg, (uint16_t)(20 + dlen));
 }
@@ -1824,8 +1820,7 @@ static int tcp_conn_can_send(const struct tcp_conn *c)
 static void tcp_conn_queue_tx(struct tcp_conn *c, const uint8_t *data,
                               uint32_t len)
 {
-    for (uint32_t i = 0; i < len; i++)
-        c->tx[i] = data[i];
+    kmemcpy(c->tx, data, len);
     c->tx_seq = c->snd_nxt;
     c->tx_len = len;
     tcp_send_seg(c, TCP_F_PSH | TCP_F_ACK, data, len);
@@ -1914,14 +1909,11 @@ static int tcp_re_drain(struct tcp_conn *c)
     uint32_t room = TCP_RX_CAP - c->rx_len;
     uint32_t n = k < room ? k : room;
     if (n) {
-        for (uint32_t i = 0; i < n; i++)
-            c->rx[c->rx_len + i] = c->ooo_buf[i];
+        kmemcpy(c->rx + c->rx_len, c->ooo_buf, n);
         c->rx_len += n;
         c->rcv_nxt += n;
-        for (uint32_t i = 0; i + n < TCP_RX_CAP; i++) {
-            c->ooo_buf[i] = c->ooo_buf[i + n];
-            c->ooo_map[i] = c->ooo_map[i + n];
-        }
+        kmemmove(c->ooo_buf, c->ooo_buf + n, TCP_RX_CAP - n);
+        kmemmove(c->ooo_map, c->ooo_map + n, TCP_RX_CAP - n);
         for (uint32_t i = TCP_RX_CAP - n; i < TCP_RX_CAP; i++)
             c->ooo_map[i] = 0;
     }
@@ -1948,10 +1940,14 @@ static int tcp_conn_recv(struct tcp_conn *c, uint8_t *out, uint32_t cap)
     uint32_t rn0 = c->rcv_nxt;
     int m = tcp_re_drain(c);
     uint32_t n = c->rx_len < cap ? c->rx_len : cap;
-    for (uint32_t i = 0; i < n; i++)
-        out[i] = c->rx[i];
-    for (uint32_t i = n; i < c->rx_len; i++)
-        c->rx[i - n] = c->rx[i];
+    kmemcpy(out, c->rx, n);
+    /* opt-004 (declared): the unread-remainder shift
+     * below is opt-001 finding 4's site; it adopts
+     * kmemmove here with its semantics unchanged -
+     * the same bytes move to the same place, and
+     * finding 4's head-indexed redesign is not in
+     * this increment. */
+    kmemmove(c->rx, c->rx + n, c->rx_len - n);
     c->rx_len -= n;
     m |= tcp_re_drain(c);
     /* Bytes the recv path itself drained were never ACKed by
