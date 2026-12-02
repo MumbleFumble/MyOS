@@ -139,7 +139,20 @@ static void log_frame(const uint8_t *f, uint16_t len)
 
 /* ---- ARP cache (8 entries, round-robin replacement) ---- */
 #define ARP_CACHE_N 8
-static struct { uint8_t ip[4]; uint8_t mac[6]; uint8_t valid; } arp_cache[ARP_CACHE_N];
+/* Phase 21 inc.3: entries age out. An entry whose
+ * age (wrap-safe unsigned subtraction on the
+ * 100 Hz tick) exceeds ARP_TTL_TICKS is treated
+ * as a miss by net_arp_lookup, so resolution
+ * re-ARPs through the existing resolve_mac path.
+ * Only arp_learn stamps/refreshes - a lookup hit
+ * must NOT refresh, or a one-way sender would
+ * keep a stale mapping alive forever. 3000 ticks
+ * = 30 s: a peer that talks back refreshes its
+ * entry on every accepted inbound frame, so a
+ * live conversation never expires; a silently
+ * moved peer is re-resolved within 30 s. */
+#define ARP_TTL_TICKS 3000
+static struct { uint8_t ip[4]; uint8_t mac[6]; uint8_t valid; uint32_t stamp; } arp_cache[ARP_CACHE_N];
 static uint32_t arp_cache_next = 0;
 
 static void arp_learn(const uint8_t *ip, const uint8_t *mac)
@@ -147,6 +160,7 @@ static void arp_learn(const uint8_t *ip, const uint8_t *mac)
     for (int i = 0; i < ARP_CACHE_N; i++) {
         if (arp_cache[i].valid && ip_eq(arp_cache[i].ip, ip)) {
             mac_copy(arp_cache[i].mac, mac);
+            arp_cache[i].stamp = timer_ticks();
             return;
         }
     }
@@ -154,6 +168,7 @@ static void arp_learn(const uint8_t *ip, const uint8_t *mac)
     arp_cache_next = (arp_cache_next + 1) % ARP_CACHE_N;
     ip_copy(arp_cache[slot].ip, ip);
     mac_copy(arp_cache[slot].mac, mac);
+    arp_cache[slot].stamp = timer_ticks();
     arp_cache[slot].valid = 1;
 }
 
@@ -161,6 +176,11 @@ int net_arp_lookup(const uint8_t ip[4], uint8_t mac_out[6])
 {
     for (int i = 0; i < ARP_CACHE_N; i++) {
         if (arp_cache[i].valid && ip_eq(arp_cache[i].ip, ip)) {
+            /* Expired entries are misses (Phase 21
+             * inc.3). Deliberately NO stamp write
+             * here: lookup never refreshes. */
+            if ((uint32_t)timer_ticks() - arp_cache[i].stamp > ARP_TTL_TICKS)
+                return 0;
             mac_copy(mac_out, arp_cache[i].mac);
             return 1;
         }
