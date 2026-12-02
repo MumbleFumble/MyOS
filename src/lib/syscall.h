@@ -179,6 +179,7 @@ struct netstat_out {
     unsigned char ip[4];
     unsigned char gw[4];
     unsigned int bad_cksum;
+    unsigned int frag_drop;   /* Phase 21 inc.4: appended, offsets unchanged */
 };
 long sys_netstat(struct netstat_out *out);
 long sys_netsend(void);

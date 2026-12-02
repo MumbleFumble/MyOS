@@ -26,6 +26,7 @@ static uint32_t stat_arp_rx = 0, stat_arp_tx = 0;
 static uint32_t stat_icmp_rx = 0, stat_icmp_tx = 0;
 static uint32_t stat_udp_rx = 0, stat_udp_tx = 0;
 static uint32_t stat_bad_cksum = 0;   /* Phase 11: dropped on checksum */
+static uint32_t stat_frag_drop = 0;   /* Phase 21 inc.4: refused fragments */
 static uint16_t ip_id_counter = 1;
 
 /* Outstanding ping state (written by the pinging task, completed by
@@ -1270,6 +1271,18 @@ static void ipv4_input(const uint8_t *f, uint16_t len)
     static const uint8_t bcast_ip[4] = {255, 255, 255, 255};
     if (!ip_eq(ip + 16, our_ip) && !ip_eq(ip + 16, bcast_ip))
         return;
+    /* Phase 21 inc.4: fragmented datagrams are
+     * refused by policy (no reassembly exists).
+     * The check sits after the destination test
+     * (fragments for other hosts are not ours to
+     * count) and BEFORE arp_learn, so a refused
+     * datagram has no side effects at all: it
+     * neither dispatches nor teaches the cache. */
+    uint16_t frag = be16(ip + 6);
+    if ((frag & 0x2000) || (frag & 0x1FFF)) {   /* MF set or offset != 0 */
+        stat_frag_drop++;
+        return;
+    }
     arp_learn(ip + 12, f + 6);
     if (ip[9] == 1)
         icmp_input(f, len, total);
@@ -2747,7 +2760,7 @@ void net_rx_task(void)
 void net_stack_stats(uint32_t *arp_rx, uint32_t *arp_tx,
                      uint32_t *icmp_rx, uint32_t *icmp_tx,
                      uint32_t *udp_rx, uint32_t *udp_tx,
-                     uint32_t *bad_cksum)
+                     uint32_t *bad_cksum, uint32_t *frag_drop)
 {
     *arp_rx = stat_arp_rx;
     *arp_tx = stat_arp_tx;
@@ -2756,4 +2769,5 @@ void net_stack_stats(uint32_t *arp_rx, uint32_t *arp_tx,
     *udp_rx = stat_udp_rx;
     *udp_tx = stat_udp_tx;
     *bad_cksum = stat_bad_cksum;
+    *frag_drop = stat_frag_drop;
 }
