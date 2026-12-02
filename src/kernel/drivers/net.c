@@ -1299,6 +1299,15 @@ struct tcp_conn {
     uint16_t peer_port, local_port;
     uint32_t snd_una, snd_nxt, rcv_nxt;
     uint8_t rx[TCP_RX_CAP];
+    /* Head-indexed ring (opt-008, opt-001 finding 4):
+     * the oldest unread byte is rx[rx_head], the
+     * rx_len unread bytes run from there wrapping at
+     * TCP_RX_CAP, and a read advances rx_head instead
+     * of shifting the remainder. rx_head < TCP_RX_CAP
+     * always; appends land at (rx_head + rx_len) %
+     * TCP_RX_CAP. Occupancy is rx_len alone, exactly
+     * as before the conversion. */
+    uint32_t rx_head;
     uint32_t rx_len;
     /* Out-of-order reassembly (Phase 15 inc.3): ooo_buf[i]
      * holds the byte for sequence rcv_nxt + i when ooo_map[i]
@@ -1743,6 +1752,7 @@ int net_tcp_connect_idx(const uint8_t ip[4], const uint8_t mac[6],
     c->snd_una = c->snd_nxt = tcp_isn(c->peer_ip, c->local_port,
                                       c->peer_port);
     c->rcv_nxt = 0;
+    c->rx_head = 0;
     c->rx_len = 0;
     c->tx_len = 0;
     c->fin_queued = 0;
@@ -1909,7 +1919,17 @@ static int tcp_re_drain(struct tcp_conn *c)
     uint32_t room = TCP_RX_CAP - c->rx_len;
     uint32_t n = k < room ? k : room;
     if (n) {
-        kmemcpy(c->rx + c->rx_len, c->ooo_buf, n);
+        /* Ring append at (rx_head + rx_len), in up
+         * to two spans when it wraps (opt-008). */
+        uint32_t tail = c->rx_head + c->rx_len;
+        if (tail >= TCP_RX_CAP)
+            tail -= TCP_RX_CAP;
+        uint32_t span = TCP_RX_CAP - tail;
+        if (span > n)
+            span = n;
+        kmemcpy(c->rx + tail, c->ooo_buf, span);
+        if (n > span)
+            kmemcpy(c->rx, c->ooo_buf + span, n - span);
         c->rx_len += n;
         c->rcv_nxt += n;
         kmemmove(c->ooo_buf, c->ooo_buf + n, TCP_RX_CAP - n);
@@ -1940,14 +1960,20 @@ static int tcp_conn_recv(struct tcp_conn *c, uint8_t *out, uint32_t cap)
     uint32_t rn0 = c->rcv_nxt;
     int m = tcp_re_drain(c);
     uint32_t n = c->rx_len < cap ? c->rx_len : cap;
-    kmemcpy(out, c->rx, n);
-    /* opt-004 (declared): the unread-remainder shift
-     * below is opt-001 finding 4's site; it adopts
-     * kmemmove here with its semantics unchanged -
-     * the same bytes move to the same place, and
-     * finding 4's head-indexed redesign is not in
-     * this increment. */
-    kmemmove(c->rx, c->rx + n, c->rx_len - n);
+    /* Copy out from rx_head, in up to two spans
+     * when the unread run wraps, then advance the
+     * head (opt-008: the per-read remainder shift
+     * that used to sit here is gone; unread bytes
+     * never move). */
+    uint32_t span = TCP_RX_CAP - c->rx_head;
+    if (span > n)
+        span = n;
+    kmemcpy(out, c->rx + c->rx_head, span);
+    if (n > span)
+        kmemcpy(out + span, c->rx, n - span);
+    c->rx_head += n;
+    if (c->rx_head >= TCP_RX_CAP)
+        c->rx_head -= TCP_RX_CAP;
     c->rx_len -= n;
     m |= tcp_re_drain(c);
     /* Bytes the recv path itself drained were never ACKed by
@@ -2028,6 +2054,7 @@ static void tcp_slot_free(struct tcp_conn *c)
     c->backlog = 0;
     c->queued_at = 0;
     c->synack_retries = 0;
+    c->rx_head = 0;
     c->rx_len = 0;
     c->tx_len = 0;
     c->fin_queued = 0;
@@ -2390,6 +2417,7 @@ static void tcp_input(const uint8_t *f, uint16_t len, uint16_t ip_total)
                         tcp_isn(ns->peer_ip, ns->local_port,
                                 ns->peer_port);
                     ns->rcv_nxt = seq + 1;
+                    ns->rx_head = 0;
                     ns->rx_len = 0;
                     ns->tx_len = 0;
                     ns->fin_queued = 0;
